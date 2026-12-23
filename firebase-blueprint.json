@@ -1,0 +1,331 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated trader profile anchored by Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["trader"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "TradingSettings": {
+      "title": "TradingSettings",
+      "description": "Customizable daily limits, markets, geographical region, timezone, and session schedule.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "maxTradesPerDay": { "type": "integer" },
+        "tradingFrequency": { "type": "string", "enum": ["scalping", "intraday", "swing", "conservative"] },
+        "allowedMarkets": { "type": "array" },
+        "allowedSymbols": { "type": "array" },
+        "region": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "activeSessions": { "type": "array" },
+        "enforceSessionSchedule": { "type": "boolean" },
+        "riskPerTradePct": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "maxTradesPerDay",
+        "tradingFrequency",
+        "allowedMarkets",
+        "allowedSymbols",
+        "region",
+        "timezone",
+        "activeSessions",
+        "enforceSessionSchedule",
+        "riskPerTradePct",
+        "updatedAt"
+      ]
+    },
+    "KnowledgeDocument": {
+      "title": "KnowledgeDocument",
+      "description": "Analyzed PDF, book excerpt, or YouTube educational resource and extracted trading concepts.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceType": { "type": "string", "enum": ["pdf", "book", "youtube", "notes"] },
+        "sourceRef": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "concepts": { "type": "array" },
+        "indicators": { "type": "array" },
+        "rulesSummary": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "sourceType",
+        "sourceRef",
+        "summary",
+        "concepts",
+        "indicators",
+        "rulesSummary",
+        "createdAt"
+      ]
+    },
+    "TradingStrategy": {
+      "title": "TradingStrategy",
+      "description": "Structured, backtestable trading strategy derived from uploaded materials or market research.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "docId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "sourceLabel": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "methodology": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "timeframe": { "type": "string", "enum": ["1m", "2m", "3m", "5m", "15m", "30m", "45m", "1h", "2h", "3h", "4h", "1d", "1w", "1M", "3M", "6M", "12M"] },
+        "preferredSymbols": { "type": "array" },
+        "preferredSessions": { "type": "array" },
+        "engineType": {
+          "type": "string",
+          "enum": ["price_action", "ema_crossover", "rsi_reversion", "macd_trend", "bollinger_breakout", "vwap_pullback", "session_breakout"]
+        },
+        "params": { "type": "object" },
+        "entryRules": { "type": "array" },
+        "exitRules": { "type": "array" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "docId",
+        "name",
+        "sourceLabel",
+        "methodology",
+        "timeframe",
+        "preferredSymbols",
+        "preferredSessions",
+        "engineType",
+        "params",
+        "entryRules",
+        "exitRules",
+        "description",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TradeRecord": {
+      "title": "TradeRecord",
+      "description": "User-authorized simulated trade execution with structured rationale and session context.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "market": { "type": "string", "enum": ["stocks", "crypto", "forex", "metals", "futures"] },
+        "side": { "type": "string", "enum": ["LONG", "SHORT"] },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "quantity": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "status": { "type": "string", "enum": ["OPEN", "CLOSED"] },
+        "pnl": { "type": "number" },
+        "pnlPct": { "type": "number" },
+        "session": { "type": "string", "enum": ["asian", "london", "new_york", "off_hours"] },
+        "strategyId": { "type": "string", "maxLength": 128 },
+        "strategyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "rationale": { "type": "object" },
+        "tradeDate": { "type": "string", "minLength": 10, "maxLength": 12 },
+        "executedAt": { "type": "string", "format": "date-time" },
+        "closedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "market",
+        "side",
+        "entryPrice",
+        "exitPrice",
+        "quantity",
+        "stopLoss",
+        "takeProfit",
+        "status",
+        "pnl",
+        "pnlPct",
+        "session",
+        "strategyId",
+        "strategyName",
+        "rationale",
+        "tradeDate",
+        "executedAt",
+        "closedAt"
+      ]
+    },
+    "BacktestRun": {
+      "title": "BacktestRun",
+      "description": "Historical 2-month strategy backtest summary and trade preview list.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "strategyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "timeframe": { "type": "string", "enum": ["1m", "2m", "3m", "5m", "15m", "30m", "45m", "1h", "2h", "3h", "4h", "1d", "1w", "1M", "3M", "6M", "12M"] },
+        "initialCapital": { "type": "number" },
+        "finalEquity": { "type": "number" },
+        "totalReturnPct": { "type": "number" },
+        "winRate": { "type": "number" },
+        "profitFactor": { "type": "number" },
+        "maxDrawdownPct": { "type": "number" },
+        "totalTrades": { "type": "integer" },
+        "verdict": { "type": "string", "enum": ["RELIABLE", "MODERATE", "NEEDS_REFINEMENT"] },
+        "sessionRespect": { "type": "boolean" },
+        "maxTradesPerDay": { "type": "integer" },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "tradesPreview": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "strategyId",
+        "strategyName",
+        "symbol",
+        "timeframe",
+        "initialCapital",
+        "finalEquity",
+        "totalReturnPct",
+        "winRate",
+        "profitFactor",
+        "maxDrawdownPct",
+        "totalTrades",
+        "verdict",
+        "sessionRespect",
+        "maxTradesPerDay",
+        "summary",
+        "tradesPreview",
+        "createdAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "AI strategist conversation message persisted per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "symbol": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "role", "content", "symbol", "createdAt"]
+    },
+    "CustomWatchlist": {
+      "title": "CustomWatchlist",
+      "description": "User-organized TradingView watchlist with category and symbol list.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "symbols": { "type": "array" },
+        "flaggedSymbols": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "category", "symbols", "flaggedSymbols", "updatedAt"]
+    },
+    "PriceAlert": {
+      "title": "PriceAlert",
+      "description": "TradingView price or indicator alert configured by the trader.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "condition": { "type": "string", "enum": ["crossing_up", "crossing_down", "rsi_overbought", "rsi_oversold"] },
+        "targetValue": { "type": "number" },
+        "note": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["ACTIVE", "TRIGGERED", "PAUSED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "symbol", "condition", "targetValue", "note", "status", "createdAt"]
+    },
+    "TraderBehaviorProfile": {
+      "title": "TraderBehaviorProfile",
+      "description": "User-controlled adaptive behavioral learning profile and retention settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "retentionEnabled": { "type": "boolean" },
+        "detectedStyle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "strengths": { "type": "array" },
+        "weaknesses": { "type": "array" },
+        "dismissedKeys": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "retentionEnabled", "detectedStyle", "strengths", "weaknesses", "dismissedKeys", "updatedAt"]
+    },
+    "BehaviorProposal": {
+      "title": "BehaviorProposal",
+      "description": "Agent-recommended strategy or risk adjustment requiring explicit user authorization.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentRole": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "rationale": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "targetScope": { "type": "string", "enum": ["strategy_params", "trading_settings"] },
+        "patch": { "type": "object" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "DISMISSED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "agentRole", "title", "rationale", "targetScope", "patch", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/TradingSettings" },
+      "description": "User trading preferences including daily limits, markets, region, timezone, and session schedule."
+    },
+    "/users/{userId}/behavior/{docId}": {
+      "schema": { "$ref": "#/entities/TraderBehaviorProfile" },
+      "description": "User-controlled adaptive behavioral memory and retention settings."
+    },
+    "/knowledgeDocs/{docId}": {
+      "schema": { "$ref": "#/entities/KnowledgeDocument" },
+      "description": "Analyzed educational materials (PDFs, books, YouTube links) owned by a trader."
+    },
+    "/strategies/{strategyId}": {
+      "schema": { "$ref": "#/entities/TradingStrategy" },
+      "description": "Structured trading strategies extracted from materials or AI market analysis."
+    },
+    "/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeRecord" },
+      "description": "User-authorized paper trades with execution rationale and session metadata."
+    },
+    "/backtests/{backtestId}": {
+      "schema": { "$ref": "#/entities/BacktestRun" },
+      "description": "Historical backtest evaluations across two-month market windows."
+    },
+    "/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "AI strategist chat history per user."
+    },
+    "/watchlists/{watchlistId}": {
+      "schema": { "$ref": "#/entities/CustomWatchlist" },
+      "description": "Custom organized watchlists owned by a trader."
+    },
+    "/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/PriceAlert" },
+      "description": "Price and indicator alerts configured by a trader."
+    },
+    "/behaviorProposals/{proposalId}": {
+      "schema": { "$ref": "#/entities/BehaviorProposal" },
+      "description": "Recommended strategy and risk adjustments requiring explicit user approval."
+    }
+  }
+}

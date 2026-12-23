@@ -1,0 +1,8 @@
+{
+  "name": "StratView",
+  "description": "AI-powered TradingView strategy desk combining document and video strategy extraction, two-month market research, session-aware trade execution, and historical backtesting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
