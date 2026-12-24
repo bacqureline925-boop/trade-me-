@@ -58,6 +58,12 @@
         "concepts": { "type": "array" },
         "indicators": { "type": "array" },
         "rulesSummary": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "normalizedSourceKey": { "type": "string", "maxLength": 256 },
+        "idempotencyKey": { "type": "string", "maxLength": 160 },
+        "evidenceProfileJson": { "type": "string", "maxLength": 16000 },
+        "artifactRefId": { "type": "string", "maxLength": 128 },
+        "evidenceCacheKey": { "type": "string", "maxLength": 128 },
+        "storageState": { "type": "string", "enum": ["COMPLETE", "CHUNKED", "PARTIAL"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -81,8 +87,8 @@
         "docId": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "minLength": 1, "maxLength": 160 },
         "sourceLabel": { "type": "string", "minLength": 1, "maxLength": 200 },
-        "methodology": { "type": "string", "minLength": 1, "maxLength": 300 },
-        "timeframe": { "type": "string", "enum": ["1m", "2m", "3m", "5m", "15m", "30m", "45m", "1h", "2h", "3h", "4h", "1d", "1w", "1M", "3M", "6M", "12M"] },
+        "methodology": { "type": "string", "maxLength": 300 },
+        "timeframe": { "type": "string", "enum": ["1m", "2m", "3m", "5m", "15m", "30m", "45m", "1h", "2h", "3h", "4h", "1d", "1w", "1M", "3M", "6M", "12M", "4H", "1D", "1H", "D", "W", "M"] },
         "preferredSymbols": { "type": "array" },
         "preferredSessions": { "type": "array" },
         "engineType": {
@@ -92,8 +98,26 @@
         "params": { "type": "object" },
         "entryRules": { "type": "array" },
         "exitRules": { "type": "array" },
-        "description": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "description": { "type": "string", "maxLength": 4000 },
         "isActive": { "type": "boolean" },
+        "traderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "traderName": { "type": "string", "maxLength": 120 },
+        "sourceId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "strategyVersion": { "type": "integer" },
+        "latestApprovedVersion": { "type": "integer" },
+        "approvalStatus": { "type": "string", "enum": ["DRAFT_PENDING_APPROVAL", "APPROVED", "REVISION_REQUESTED"] },
+        "executionRestricted": { "type": "boolean" },
+        "schemaVersion": { "type": "integer" },
+        "correctionCount": { "type": "integer" },
+        "compilerSpecJson": { "type": "string", "maxLength": 180000 },
+        "visualSpecJson": { "type": "string", "maxLength": 32000 },
+        "pineScript": { "type": "string", "maxLength": 120000 },
+        "modelVariantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "modelVariantName": { "type": "string", "maxLength": 160 },
+        "idempotencyKey": { "type": "string", "maxLength": 160 },
+        "compilerSpecArtifactId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "compilerSpecChunkCount": { "type": "integer" },
+        "storageState": { "type": "string", "enum": ["COMPLETE", "CHUNKED"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -165,12 +189,13 @@
     },
     "BacktestRun": {
       "title": "BacktestRun",
-      "description": "Historical 2-month strategy backtest summary and trade preview list.",
+      "description": "Historical strategy backtest summary, execution config snapshot, and trade preview list.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "strategyId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "strategyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "strategyVersion": { "type": "integer" },
         "symbol": { "type": "string", "minLength": 1, "maxLength": 40 },
         "timeframe": { "type": "string", "enum": ["1m", "2m", "3m", "5m", "15m", "30m", "45m", "1h", "2h", "3h", "4h", "1d", "1w", "1M", "3M", "6M", "12M"] },
         "initialCapital": { "type": "number" },
@@ -185,6 +210,23 @@
         "maxTradesPerDay": { "type": "integer" },
         "summary": { "type": "string", "minLength": 1, "maxLength": 2000 },
         "tradesPreview": { "type": "array" },
+        "datasetHash": { "type": "string", "maxLength": 80 },
+        "executionFingerprint": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["COMPLETED", "BLOCKED", "FAILED", "INSUFFICIENT_DATA"] },
+        "failureCategory": {
+          "type": "string",
+          "enum": ["NONE", "BLOCKED_STRATEGY", "INSUFFICIENT_DATA", "HTF_UNAVAILABLE", "EXECUTION_ERROR", "ZERO_TRADES_VALID", "MISSING_INFO"]
+        },
+        "riskPerTradePct": { "type": "number" },
+        "windowStart": { "type": "string", "maxLength": 24 },
+        "windowEnd": { "type": "string", "maxLength": 24 },
+        "barsEvaluated": { "type": "integer" },
+        "dataSource": { "type": "string", "maxLength": 120 },
+        "configUsedJson": { "type": "string", "maxLength": 2400 },
+        "htfDataStatusText": { "type": "string", "maxLength": 400 },
+        "diagnosticsSummary": { "type": "string", "maxLength": 800 },
+        "requestedWindowJson": { "type": "string", "maxLength": 800 },
+        "timeframeHierarchyJson": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -280,6 +322,335 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "agentRole", "title", "rationale", "targetScope", "patch", "status", "createdAt"]
+    },
+    "TraderMethodologyProfile": {
+      "title": "TraderMethodologyProfile",
+      "description": "Isolated per-trader methodology profile and terminology glossary scoped to ownerId.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "summary": { "type": "string", "maxLength": 1200 },
+        "terminologyGlossaryJson": { "type": "string", "maxLength": 24000 },
+        "sourceDocIds": { "type": "array" },
+        "strategyIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "displayName", "slug", "summary", "terminologyGlossaryJson", "sourceDocIds", "strategyIds", "createdAt", "updatedAt"]
+    },
+    "StrategyVersionSnapshot": {
+      "title": "StrategyVersionSnapshot",
+      "description": "Immutable approved or drafted snapshot of a strategy specification and Pine code.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "traderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "integer" },
+        "approvalStatus": { "type": "string", "enum": ["DRAFT_PENDING_APPROVAL", "APPROVED", "REVISION_REQUESTED"] },
+        "executionRestricted": { "type": "boolean" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "methodology": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "timeframe": { "type": "string", "enum": ["1m", "2m", "3m", "5m", "15m", "30m", "45m", "1h", "2h", "3h", "4h", "1d", "1w", "1M", "3M", "6M", "12M"] },
+        "engineType": { "type": "string", "enum": ["price_action", "ema_crossover", "rsi_reversion", "macd_trend", "bollinger_breakout", "vwap_pullback", "session_breakout"] },
+        "params": { "type": "object" },
+        "entryRules": { "type": "array" },
+        "exitRules": { "type": "array" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "compilerSpecJson": { "type": "string", "maxLength": 180000 },
+        "visualSpecJson": { "type": "string", "maxLength": 32000 },
+        "pineScript": { "type": "string", "maxLength": 120000 },
+        "validationSummary": { "type": "string", "maxLength": 600 },
+        "changeNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "strategyId", "traderId", "sourceId", "version", "approvalStatus",
+        "executionRestricted", "name", "methodology", "timeframe", "engineType", "params",
+        "entryRules", "exitRules", "description", "compilerSpecJson", "visualSpecJson",
+        "pineScript", "validationSummary", "changeNote", "createdAt"
+      ]
+    },
+    "StrategyCorrectionEntry": {
+      "title": "StrategyCorrectionEntry",
+      "description": "Immutable revision, correction, approval, or migration audit entry for a strategy.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "traderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromVersion": { "type": "integer" },
+        "toVersion": { "type": "integer" },
+        "note": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "category": { "type": "string", "enum": ["user_revision", "approval", "pine_update", "migration", "validation"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "strategyId", "traderId", "fromVersion", "toVersion", "note", "category", "createdAt"]
+    },
+    "StrategyValidationEntry": {
+      "title": "StrategyValidationEntry",
+      "description": "Immutable validation gate evaluation entry recorded for a strategy version.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "traderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyVersion": { "type": "integer" },
+        "overallStatus": { "type": "string", "enum": ["VERIFIED", "NEEDS_REFINEMENT", "BLOCKED"] },
+        "evidenceAccessLevel": { "type": "string", "maxLength": 60 },
+        "symbol": { "type": "string", "maxLength": 40 },
+        "timeframe": { "type": "string", "maxLength": 20 },
+        "signalsTriggered": { "type": "integer" },
+        "reportJson": { "type": "string", "maxLength": 40000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "strategyId", "traderId", "strategyVersion", "overallStatus",
+        "evidenceAccessLevel", "symbol", "timeframe", "signalsTriggered", "reportJson", "createdAt"
+      ]
+    },
+    "StrategyAuditEntry": {
+      "title": "StrategyAuditEntry",
+      "description": "Immutable independent Pine Script v6 code-to-spec audit bound to strategyVersion, specFingerprint, and codeFingerprint.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "traderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyVersion": { "type": "integer" },
+        "irVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "specFingerprint": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "codeFingerprint": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "status": { "type": "string", "enum": ["PASSED", "FAILED", "BLOCKED"] },
+        "passed": { "type": "boolean" },
+        "findingCount": { "type": "integer" },
+        "reportJson": { "type": "string", "maxLength": 60000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "strategyId", "traderId", "strategyVersion", "irVersion",
+        "specFingerprint", "codeFingerprint", "status", "passed", "findingCount",
+        "reportJson", "createdAt"
+      ]
+    },
+    "StrategyParityEntry": {
+      "title": "StrategyParityEntry",
+      "description": "Immutable 3-way deterministic parity report bound to strategyVersion, specFingerprint, and codeFingerprint.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "traderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyVersion": { "type": "integer" },
+        "irVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "specFingerprint": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "codeFingerprint": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "symbol": { "type": "string", "maxLength": 40 },
+        "timeframe": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["PASSED", "FAILED", "BLOCKED"] },
+        "passed": { "type": "boolean" },
+        "discrepancyCount": { "type": "integer" },
+        "tradingViewVerified": { "type": "boolean" },
+        "reportJson": { "type": "string", "maxLength": 80000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "strategyId", "traderId", "strategyVersion", "irVersion",
+        "specFingerprint", "codeFingerprint", "symbol", "timeframe", "status",
+        "passed", "discrepancyCount", "tradingViewVerified", "reportJson", "createdAt"
+      ]
+    },
+    "ExternalTradingViewVerificationEntry": {
+      "title": "ExternalTradingViewVerificationEntry",
+      "description": "Immutable external TradingView Strategy Tester CSV verification report bound to strategy version, fingerprints, and dataset hash.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "traderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "strategyVersion": { "type": "integer" },
+        "irVersion": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "specFingerprint": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "codeFingerprint": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "datasetHash": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "symbol": { "type": "string", "maxLength": 40 },
+        "timeframe": { "type": "string", "maxLength": 20 },
+        "status": { "type": "string", "enum": ["VERIFIED", "FAILED", "BLOCKED", "INCOMPLETE"] },
+        "tradingViewVerified": { "type": "boolean" },
+        "verificationScope": { "type": "string", "enum": ["EXTERNAL_TRADINGVIEW_CSV", "INTERNAL_ONLY_NO_CSV"] },
+        "csvRowsParsed": { "type": "integer" },
+        "tvTradesPaired": { "type": "integer" },
+        "canonicalTradeCount": { "type": "integer" },
+        "matchedTrades": { "type": "integer" },
+        "reportJson": { "type": "string", "maxLength": 80000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "strategyId", "traderId", "strategyVersion", "irVersion",
+        "specFingerprint", "codeFingerprint", "datasetHash", "symbol", "timeframe",
+        "status", "tradingViewVerified", "verificationScope", "csvRowsParsed",
+        "tvTradesPaired", "canonicalTradeCount", "matchedTrades", "reportJson", "createdAt"
+      ]
+    },
+    "WorkflowRun": {
+      "title": "WorkflowRun",
+      "description": "Persisted Phase 2C multi-agent orchestration run with sequential specialist invocation records, token counts, and artifact fingerprints.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "intentTier": { "type": "string", "enum": ["SIMPLE_CONVERSATIONAL", "TRADER_METHODOLOGY_QA", "TARGETED_REVISION", "FULL_STRATEGY_PIPELINE"] },
+        "intentReason": { "type": "string", "maxLength": 600 },
+        "status": { "type": "string", "enum": ["RUNNING", "COMPLETED", "BLOCKED", "FAILED", "CANCELLED"] },
+        "currentStage": { "type": "string", "enum": ["00", "01", "02", "03", "04", "05", "06", "07", "08"] },
+        "targetStartStage": { "type": "string", "enum": ["00", "01", "02", "03", "04", "05", "06", "07", "08"] },
+        "completedStages": { "type": "array" },
+        "strategyId": { "type": "string", "maxLength": 128 },
+        "strategyVersion": { "type": "integer" },
+        "traderId": { "type": "string", "maxLength": 128 },
+        "sourceId": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "timeframe": { "type": "string", "enum": ["1m", "2m", "3m", "5m", "15m", "30m", "45m", "1h", "2h", "3h", "4h", "1d", "1w", "1M", "3M", "6M", "12M"] },
+        "cancelRequested": { "type": "boolean" },
+        "totalDurationMs": { "type": "integer" },
+        "totalTokensPrompt": { "type": "integer" },
+        "totalTokensOutput": { "type": "integer" },
+        "totalTokensThought": { "type": "integer" },
+        "totalTokensCount": { "type": "integer" },
+        "totalTokensEstimated": { "type": "boolean" },
+        "artifactFingerprintsJson": { "type": "string", "maxLength": 4000 },
+        "agentInvocationsJson": { "type": "string", "maxLength": 120000 },
+        "finalReply": { "type": "string", "maxLength": 16000 },
+        "failureReason": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "idempotencyKey", "intentTier", "intentReason", "status",
+        "currentStage", "targetStartStage", "completedStages", "strategyId",
+        "strategyVersion", "traderId", "sourceId", "symbol", "timeframe",
+        "cancelRequested", "totalDurationMs", "totalTokensPrompt",
+        "totalTokensOutput", "totalTokensThought", "totalTokensCount",
+        "totalTokensEstimated", "artifactFingerprintsJson",
+        "agentInvocationsJson", "finalReply", "failureReason",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "KnowledgeArtifact": {
+      "title": "KnowledgeArtifact",
+      "description": "Immutable owner-scoped artifact chunk for oversized compiler specs, audiovisual observations, rule preservation ledgers, or semantic completeness reports.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "parentType": { "type": "string", "enum": ["knowledgeDoc", "strategy", "ingestionJob"] },
+        "parentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "artifactKind": {
+          "type": "string",
+          "enum": [
+            "compiler_spec_chunk",
+            "audiovisual_evidence",
+            "rule_preservation_ledger",
+            "semantic_completeness_report",
+            "source_evidence_cache"
+          ]
+        },
+        "chunkIndex": { "type": "integer" },
+        "chunkCount": { "type": "integer" },
+        "payloadHash": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "byteLength": { "type": "integer" },
+        "payloadJson": { "type": "string", "maxLength": 200000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "parentType", "parentId", "artifactKind", "chunkIndex",
+        "chunkCount", "payloadHash", "byteLength", "payloadJson", "createdAt"
+      ]
+    },
+    "IngestionJob": {
+      "title": "IngestionJob",
+      "description": "Owner-scoped durable mirror of an asynchronous segmented video/source ingestion job and its checkpoint summary.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "normalizedSourceKey": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "sourceType": { "type": "string", "enum": ["pdf", "book", "youtube", "notes"] },
+        "sourceRef": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "title": { "type": "string", "maxLength": 200 },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "probing", "segmenting", "analyzing_segments", "consolidating", "sanitizing", "completed", "partial", "cancelled", "failed"]
+        },
+        "progressPct": { "type": "integer" },
+        "currentStep": { "type": "string", "maxLength": 600 },
+        "error": { "type": "string", "maxLength": 2000 },
+        "durationSeconds": { "type": "integer" },
+        "plannedSegmentCount": { "type": "integer" },
+        "completedSegmentIndicesJson": { "type": "string", "maxLength": 2000 },
+        "segmentCoveragePct": { "type": "integer" },
+        "conflictCount": { "type": "integer" },
+        "apiCalls": { "type": "integer" },
+        "retries": { "type": "integer" },
+        "cacheHits": { "type": "integer" },
+        "totalTokens": { "type": "integer" },
+        "videoTokens": { "type": "integer" },
+        "artifactRefId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "idempotencyKey", "normalizedSourceKey", "sourceType", "sourceRef",
+        "title", "status", "progressPct", "currentStep", "error", "durationSeconds",
+        "plannedSegmentCount", "completedSegmentIndicesJson", "segmentCoveragePct",
+        "conflictCount", "apiCalls", "retries", "cacheHits", "totalTokens",
+        "videoTokens", "artifactRefId", "createdAt", "updatedAt"
+      ]
+    },
+    "IngestionJobSegment": {
+      "title": "IngestionJobSegment",
+      "description": "Owner-scoped durable checkpoint record for a single completed video segment.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "segmentIndex": { "type": "integer" },
+        "startSec": { "type": "integer" },
+        "endSec": { "type": "integer" },
+        "label": { "type": "string", "maxLength": 200 },
+        "payloadHash": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "payloadJson": { "type": "string", "maxLength": 200000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "jobId", "segmentIndex", "startSec", "endSec",
+        "label", "payloadHash", "payloadJson", "createdAt"
+      ]
+    },
+    "EvidenceCacheEntry": {
+      "title": "EvidenceCacheEntry",
+      "description": "Owner-scoped validated source evidence cache index pointing to immutable artifact chunks.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "normalizedSourceKey": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "sourceType": { "type": "string", "enum": ["pdf", "book", "youtube", "notes"] },
+        "sourceRef": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "payloadHash": { "type": "string", "minLength": 16, "maxLength": 128, "pattern": "^[a-f0-9]+$" },
+        "artifactRefId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "durationSeconds": { "type": "integer" },
+        "segmentCount": { "type": "integer" },
+        "expiresAtIso": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "normalizedSourceKey", "sourceType", "sourceRef", "payloadHash",
+        "artifactRefId", "durationSeconds", "segmentCount", "expiresAtIso",
+        "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -299,9 +670,37 @@
       "schema": { "$ref": "#/entities/KnowledgeDocument" },
       "description": "Analyzed educational materials (PDFs, books, YouTube links) owned by a trader."
     },
+    "/traders/{traderId}": {
+      "schema": { "$ref": "#/entities/TraderMethodologyProfile" },
+      "description": "Isolated studied trader methodology profiles and terminology glossaries scoped per user."
+    },
     "/strategies/{strategyId}": {
       "schema": { "$ref": "#/entities/TradingStrategy" },
       "description": "Structured trading strategies extracted from materials or AI market analysis."
+    },
+    "/strategies/{strategyId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/StrategyVersionSnapshot" },
+      "description": "Immutable versioned snapshots of strategy specs, approval status, and Pine Script."
+    },
+    "/strategies/{strategyId}/corrections/{correctionId}": {
+      "schema": { "$ref": "#/entities/StrategyCorrectionEntry" },
+      "description": "Immutable audit trail of strategy revisions, approvals, Pine updates, and migrations."
+    },
+    "/strategies/{strategyId}/validations/{validationId}": {
+      "schema": { "$ref": "#/entities/StrategyValidationEntry" },
+      "description": "Immutable validation gate history per strategy version."
+    },
+    "/strategies/{strategyId}/audits/{auditId}": {
+      "schema": { "$ref": "#/entities/StrategyAuditEntry" },
+      "description": "Immutable independent Pine Script v6 code-to-spec audit reports bound to exact strategy version and fingerprints."
+    },
+    "/strategies/{strategyId}/parityReports/{reportId}": {
+      "schema": { "$ref": "#/entities/StrategyParityEntry" },
+      "description": "Immutable deterministic parity test reports bound to exact strategy version and fingerprints."
+    },
+    "/strategies/{strategyId}/tvVerifications/{verificationId}": {
+      "schema": { "$ref": "#/entities/ExternalTradingViewVerificationEntry" },
+      "description": "Immutable external TradingView Strategy Tester CSV verification entries bound to strategy version, fingerprints, and dataset hash."
     },
     "/trades/{tradeId}": {
       "schema": { "$ref": "#/entities/TradeRecord" },
@@ -326,6 +725,30 @@
     "/behaviorProposals/{proposalId}": {
       "schema": { "$ref": "#/entities/BehaviorProposal" },
       "description": "Recommended strategy and risk adjustments requiring explicit user approval."
+    },
+    "/workflowRuns/{runId}": {
+      "schema": { "$ref": "#/entities/WorkflowRun" },
+      "description": "Owner-scoped Phase 2C sequential multi-agent orchestration runs with execution traces and metrics."
+    },
+    "/knowledgeArtifacts/{artifactId}": {
+      "schema": { "$ref": "#/entities/KnowledgeArtifact" },
+      "description": "Owner-scoped immutable chunked artifacts for large knowledge/evidence payloads."
+    },
+    "/strategies/{strategyId}/artifacts/{artifactId}": {
+      "schema": { "$ref": "#/entities/KnowledgeArtifact" },
+      "description": "Owner-scoped immutable overflow artifact chunks attached to a strategy (specs >180KB, audiovisual evidence, rule ledgers)."
+    },
+    "/ingestionJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/IngestionJob" },
+      "description": "Owner-scoped durable cloud mirror of segmented asynchronous ingestion jobs and recovery checkpoints."
+    },
+    "/ingestionJobs/{jobId}/segments/{segmentId}": {
+      "schema": { "$ref": "#/entities/IngestionJobSegment" },
+      "description": "Owner-scoped durable checkpoint documents for completed video segments."
+    },
+    "/evidenceCache/{cacheKey}": {
+      "schema": { "$ref": "#/entities/EvidenceCacheEntry" },
+      "description": "Owner-scoped source evidence cache entries referencing immutable artifact documents."
     }
   }
 }

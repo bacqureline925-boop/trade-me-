@@ -11,12 +11,18 @@ import {
   Upload,
   Youtube,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatFileSize } from '../lib/chunkedUpload';
 import type {
+  AgentStageNumber,
+  ExternalTradingViewVerificationEntry,
+  ExternalTradingViewVerificationReport,
   KnowledgeDocument,
+  PineCodeAuditReport,
   StrategyLearningStage,
+  StrategyParityReport,
   TradingStrategy,
+  WorkflowRun,
 } from '../types/trading';
 
 interface KnowledgeBaseViewProps {
@@ -44,6 +50,25 @@ interface KnowledgeBaseViewProps {
   onApproveStrategySpec?: (strategyId: string) => void;
   onAddSpecRevisionNote?: (strategyId: string, note: string) => void;
   onValidateStrategy?: (strategyId: string) => Promise<void>;
+  onRunParityAudit?: (strategyId: string) => Promise<{
+    audit: PineCodeAuditReport;
+    parity: StrategyParityReport;
+  }>;
+  onVerifyTradingViewCsv?: (
+    strategyId: string,
+    csvText: string,
+  ) => Promise<ExternalTradingViewVerificationReport>;
+  workflowRuns?: WorkflowRun[];
+  onReviseWorkflowStage?: (
+    strategyId: string,
+    fromStage: AgentStageNumber,
+    note?: string,
+  ) => Promise<void>;
+  onResumeWorkflowRun?: (runId: string, fromStage?: AgentStageNumber) => Promise<void>;
+  onCancelWorkflowRun?: (runId: string) => Promise<void>;
+  onLoadStrategyHistory?: (strategyId: string) => Promise<{
+    tvVerifications: ExternalTradingViewVerificationEntry[];
+  } | null>;
   onDeleteDoc: (docId: string) => Promise<void>;
   onDeleteStrategy: (strategyId: string) => Promise<void>;
 }
@@ -72,6 +97,13 @@ export function KnowledgeBaseView({
   onApproveStrategySpec,
   onAddSpecRevisionNote,
   onValidateStrategy,
+  onRunParityAudit,
+  onVerifyTradingViewCsv,
+  workflowRuns = [],
+  onReviseWorkflowStage,
+  onResumeWorkflowRun,
+  onCancelWorkflowRun,
+  onLoadStrategyHistory,
   onDeleteDoc,
   onDeleteStrategy,
 }: KnowledgeBaseViewProps) {
@@ -87,12 +119,38 @@ export function KnowledgeBaseView({
   } | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [progressLabel, setProgressLabel] = useState<string | null>(null);
+  const [progressLog, setProgressLog] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedSpecIds, setExpandedSpecIds] = useState<Record<string, boolean>>({});
   const [expandedOpsIds, setExpandedOpsIds] = useState<Record<string, boolean>>({});
   const [validatingId, setValidatingId] = useState<string | null>(null);
   const [validationErrorById, setValidationErrorById] = useState<Record<string, string>>({});
+  const [auditingId, setAuditingId] = useState<string | null>(null);
+  const [tvVerifyingId, setTvVerifyingId] = useState<string | null>(null);
+  const [revisingStageKey, setRevisingStageKey] = useState<string | null>(null);
+  const [resumingRunId, setResumingRunId] = useState<string | null>(null);
+  const [parityResultById, setParityResultById] = useState<
+    Record<string, { audit: PineCodeAuditReport; parity: StrategyParityReport }>
+  >({});
+  const [tvReportById, setTvReportById] = useState<
+    Record<string, ExternalTradingViewVerificationReport>
+  >({});
   const [revisionDraftById, setRevisionDraftById] = useState<Record<string, string>>({});
+  const loadedHistoryIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!onLoadStrategyHistory || !activeStrategyId) return;
+    if (loadedHistoryIdsRef.current.has(activeStrategyId)) return;
+    loadedHistoryIdsRef.current.add(activeStrategyId);
+    onLoadStrategyHistory(activeStrategyId)
+      .then((hist) => {
+        const latestTv = hist?.tvVerifications?.[0]?.report;
+        if (latestTv) {
+          setTvReportById((prev) => (prev[activeStrategyId] ? prev : { ...prev, [activeStrategyId]: latestTv }));
+        }
+      })
+      .catch(() => {});
+  }, [activeStrategyId, onLoadStrategyHistory]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setErrorMsg(null);
@@ -113,6 +171,12 @@ export function KnowledgeBaseView({
     e.preventDefault();
     setErrorMsg(null);
     setProgressLabel(null);
+    setProgressLog([]);
+
+    const pushProgress = (step: string) => {
+      setProgressLabel(step);
+      setProgressLog((prev) => (prev[prev.length - 1] === step ? prev : [...prev.slice(-11), step]));
+    };
 
     try {
       setIsAnalyzing(true);
@@ -132,7 +196,7 @@ export function KnowledgeBaseView({
             fileSizeBytes: docFile.sizeBytes,
             textContent: bookText.trim() || undefined,
           },
-          (step) => setProgressLabel(step),
+          pushProgress,
         );
         setDocFile(null);
         setBookText('');
@@ -149,7 +213,7 @@ export function KnowledgeBaseView({
             sourceRef: youtubeUrl.trim(),
             textContent: bookText.trim() || undefined,
           },
-          (step) => setProgressLabel(step),
+          pushProgress,
         );
         setYoutubeUrl('');
         setBookText('');
@@ -166,7 +230,7 @@ export function KnowledgeBaseView({
             sourceRef: title.trim() || 'Book Excerpt',
             textContent: bookText.trim(),
           },
-          (step) => setProgressLabel(step),
+          pushProgress,
         );
         setBookText('');
         setTitle('');
@@ -365,6 +429,30 @@ export function KnowledgeBaseView({
               'Analyze Material & Extract Strategy'
             )}
           </button>
+
+          {isAnalyzing && progressLog.length > 0 && (
+            <div className="p-2.5 rounded-md border border-[#2962FF]/30 bg-[#2962FF]/5 space-y-1 max-h-44 overflow-y-auto">
+              <div className="text-[10px] font-mono uppercase font-semibold text-[#2962FF]">
+                Live Multi-Agent Pipeline Progress
+              </div>
+              {progressLog.map((step, idx) => {
+                const isLatest = idx === progressLog.length - 1;
+                return (
+                  <div
+                    key={`${idx}-${step.slice(0, 24)}`}
+                    className={`text-[10.5px] font-mono leading-snug ${
+                      isLatest
+                        ? 'text-slate-900 dark:text-white font-medium'
+                        : 'text-slate-500 dark:text-[#787B86]'
+                    }`}
+                  >
+                    {isLatest ? '› ' : '✓ '}
+                    {step}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </form>
 
         {/* Extracted Strategies & Source Documents */}
@@ -523,6 +611,64 @@ export function KnowledgeBaseView({
                                         Ordered Sequence
                                       </span>
                                     )}
+                                    {strat.compilerSpec.evidence_profile && (() => {
+                                      const ep = strat.compilerSpec!.evidence_profile!;
+                                      const labels: Record<string, string> = {
+                                        full_video_multimodal: 'Full Video Verified',
+                                        transcript_and_frames: 'Transcript + Frames',
+                                        transcript_only: 'Transcript Only',
+                                        storyboard_partial: 'Partial Storyboard',
+                                        thumbnail_only: 'Thumbnail Only',
+                                        metadata_only: 'Metadata Only',
+                                        document_full: 'Full Document',
+                                        text_notes: 'Text Notes',
+                                      };
+                                      const severe =
+                                        ep.access_level === 'thumbnail_only' ||
+                                        ep.access_level === 'metadata_only';
+                                      return (
+                                        <span
+                                          title={ep.verification_note}
+                                          className={`px-1.5 py-0.5 rounded font-mono text-[10px] border ${
+                                            ep.is_complete
+                                              ? 'border-[#089981]/40 bg-[#089981]/10 text-[#089981]'
+                                              : severe
+                                                ? 'border-[#F23645]/40 bg-[#F23645]/10 text-[#F23645] font-semibold'
+                                                : 'border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#B45309] dark:text-[#FBBF24]'
+                                          }`}
+                                        >
+                                          {labels[ep.access_level] || ep.access_level}
+                                          {ep.timestamp_citations_found > 0 ? ` · ${ep.timestamp_citations_found}ts` : ''}
+                                        </span>
+                                      );
+                                    })()}
+                                    {strat.traderName && (
+                                      <span
+                                        title={`Isolated trader methodology ID: ${strat.traderId || 'unassigned'}`}
+                                        className="px-1.5 py-0.5 rounded font-mono text-[10px] border border-slate-300/80 dark:border-[#363A45] bg-slate-100/80 dark:bg-[#1E222D] text-slate-600 dark:text-[#B2B5BE]"
+                                      >
+                                        {strat.traderName}
+                                      </span>
+                                    )}
+                                    <span
+                                      title={strat.sourceId ? `Source ID: ${strat.sourceId}` : undefined}
+                                      className="px-1.5 py-0.5 rounded font-mono text-[10px] border border-slate-300/80 dark:border-[#363A45] bg-slate-50 dark:bg-[#131722] text-slate-600 dark:text-[#B2B5BE]"
+                                    >
+                                      v{strat.strategyVersion ?? 1}
+                                    </span>
+                                    {(strat.latestApprovedVersion ?? 0) > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded font-mono text-[10px] border border-[#089981]/40 bg-[#089981]/10 text-[#089981]">
+                                        Approved v{strat.latestApprovedVersion}
+                                      </span>
+                                    )}
+                                    {strat.executionRestricted && (
+                                      <span
+                                        title="Execution restricted until source evidence and required rules are complete and verified."
+                                        className="px-1.5 py-0.5 rounded font-mono text-[10px] border border-[#F23645]/40 bg-[#F23645]/10 text-[#F23645] font-semibold"
+                                      >
+                                        Restricted
+                                      </span>
+                                    )}
                                   </div>
 
                                   <div className="flex items-center gap-1.5">
@@ -568,6 +714,39 @@ export function KnowledgeBaseView({
                                         {activeSymbol ? `Validate (${activeSymbol.includes(':') ? activeSymbol.split(':')[1] : activeSymbol})` : 'Run Validation'}
                                       </button>
                                     )}
+                                    {onRunParityAudit && (
+                                      <button
+                                        type="button"
+                                        disabled={auditingId === strat.id}
+                                        onClick={async () => {
+                                          setAuditingId(strat.id);
+                                          setValidationErrorById((p) => {
+                                            const next = { ...p };
+                                            delete next[strat.id];
+                                            return next;
+                                          });
+                                          try {
+                                            const res = await onRunParityAudit(strat.id);
+                                            setParityResultById((p) => ({ ...p, [strat.id]: res }));
+                                          } catch (err) {
+                                            setValidationErrorById((p) => ({
+                                              ...p,
+                                              [strat.id]: err instanceof Error ? err.message : 'Audit & parity check failed.',
+                                            }));
+                                          } finally {
+                                            setAuditingId(null);
+                                          }
+                                        }}
+                                        className="px-2.5 py-1 rounded border border-[#089981]/50 text-[#089981] hover:bg-[#089981] hover:text-white disabled:opacity-60 font-medium text-[10.5px] flex items-center gap-1 transition-colors"
+                                      >
+                                        {auditingId === strat.id ? (
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                        ) : (
+                                          <ShieldCheck className="w-3 h-3" />
+                                        )}
+                                        Audit &amp; Parity
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
 
@@ -576,6 +755,327 @@ export function KnowledgeBaseView({
                                     {validationErrorById[strat.id]}
                                   </div>
                                 )}
+
+                                {parityResultById[strat.id] && (() => {
+                                  const { audit, parity } = parityResultById[strat.id];
+                                  return (
+                                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#131722] space-y-1.5 text-[10.5px]">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="font-mono uppercase text-[10px] font-semibold text-slate-700 dark:text-[#D1D4DC]">
+                                          Phase 2B Parity &amp; Audit · IR {parity.irVersion} · v{parity.strategyVersion}
+                                        </span>
+                                        <div className="flex items-center gap-1.5 font-mono text-[9.5px]">
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded font-semibold ${
+                                              audit.status === 'PASSED'
+                                                ? 'bg-[#089981]/15 text-[#089981]'
+                                                : 'bg-[#F23645]/15 text-[#F23645]'
+                                            }`}
+                                          >
+                                            Audit: {audit.status}
+                                          </span>
+                                          <span
+                                            className={`px-1.5 py-0.5 rounded font-semibold ${
+                                              parity.status === 'PASSED'
+                                                ? 'bg-[#089981]/15 text-[#089981]'
+                                                : 'bg-[#F23645]/15 text-[#F23645]'
+                                            }`}
+                                          >
+                                            Parity: {parity.status}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div className="font-mono text-[9.5px] text-slate-500 dark:text-[#787B86] break-all">
+                                        spec: {parity.specFingerprint.slice(0, 16)}… · code: {parity.codeFingerprint.slice(0, 16)}… · trades: {parity.canonicalMetrics.tradeCount} vs {parity.pineMetrics.tradeCount}
+                                      </div>
+                                      <div className="text-slate-700 dark:text-[#D1D4DC]">{parity.summary}</div>
+                                      <div className="text-[9.5px] text-[#B45309] dark:text-[#FBBF24]">
+                                        {parity.tradingViewDisclaimer}
+                                      </div>
+                                      {(audit.findings.length > 0 || parity.discrepancies.length > 0) && (
+                                        <ul className="list-disc pl-4 space-y-0.5 text-[10px] text-slate-600 dark:text-[#B2B5BE]">
+                                          {audit.findings.slice(0, 5).map((f) => (
+                                            <li key={f.id}>
+                                              <span className="font-mono font-semibold">[{f.severity}]</span> {f.message}
+                                            </li>
+                                          ))}
+                                            {parity.discrepancies.slice(0, 5).map((d, idx) => (
+                                              <li key={`disc-${idx}`}>
+                                                <span className="font-mono font-semibold">[{d.type}]</span> {d.detail}
+                                              </li>
+                                            ))}
+                                          </ul>
+                                        )}
+                                        {onVerifyTradingViewCsv && (
+                                          <div className="pt-1.5 mt-1.5 border-t border-slate-200/80 dark:border-[#2A2E39] space-y-1.5">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <span className="font-mono uppercase text-[9.5px] font-semibold text-slate-600 dark:text-[#B2B5BE]">
+                                                External TradingView CSV Verification
+                                              </span>
+                                              <label className="px-2 py-0.5 rounded border border-[#2962FF]/50 text-[#2962FF] hover:bg-[#2962FF] hover:text-white cursor-pointer font-medium text-[10px] inline-flex items-center gap-1 transition-colors">
+                                                {tvVerifyingId === strat.id ? (
+                                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                                ) : (
+                                                  <Upload className="w-3 h-3" />
+                                                )}
+                                                <span>{tvVerifyingId === strat.id ? 'Verifying…' : 'Upload TV CSV'}</span>
+                                                <input
+                                                  type="file"
+                                                  accept=".csv,text/csv"
+                                                  className="sr-only"
+                                                  disabled={tvVerifyingId === strat.id}
+                                                  onChange={async (e) => {
+                                                    const file = e.target.files?.[0];
+                                                    e.target.value = '';
+                                                    if (!file) return;
+                                                    if (file.size > 2_000_000) {
+                                                      setValidationErrorById((p) => ({
+                                                        ...p,
+                                                        [strat.id]: 'TradingView CSV exceeds the 2 MB upload limit.',
+                                                      }));
+                                                      return;
+                                                    }
+                                                    setTvVerifyingId(strat.id);
+                                                    setValidationErrorById((p) => {
+                                                      const next = { ...p };
+                                                      delete next[strat.id];
+                                                      return next;
+                                                    });
+                                                    try {
+                                                      const csvText = await file.text();
+                                                      const report = await onVerifyTradingViewCsv(strat.id, csvText);
+                                                      setTvReportById((p) => ({ ...p, [strat.id]: report }));
+                                                    } catch (err) {
+                                                      setValidationErrorById((p) => ({
+                                                        ...p,
+                                                        [strat.id]:
+                                                          err instanceof Error
+                                                            ? err.message
+                                                            : 'TradingView CSV verification failed.',
+                                                      }));
+                                                    } finally {
+                                                      setTvVerifyingId(null);
+                                                    }
+                                                  }}
+                                                />
+                                              </label>
+                                            </div>
+                                            {tvReportById[strat.id] && (() => {
+                                              const tv = tvReportById[strat.id];
+                                              return (
+                                                <div className="p-2 rounded bg-white dark:bg-[#1E222D] border border-slate-200 dark:border-[#2A2E39] space-y-1 text-[10px]">
+                                                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[9.5px]">
+                                                    <span
+                                                      className={`px-1.5 py-0.5 rounded font-semibold ${
+                                                        tv.status === 'VERIFIED'
+                                                          ? 'bg-[#089981]/15 text-[#089981]'
+                                                          : tv.status === 'INCOMPLETE'
+                                                            ? 'bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24]'
+                                                            : 'bg-[#F23645]/15 text-[#F23645]'
+                                                      }`}
+                                                    >
+                                                      TV: {tv.status} (verified: {String(tv.tradingViewVerified)})
+                                                    </span>
+                                                    <span className="text-slate-500 dark:text-[#787B86]">
+                                                      dataset: {tv.datasetHash.slice(0, 12)}… · matched: {tv.matchedTrades}/{tv.tvTradesPaired}
+                                                    </span>
+                                                  </div>
+                                                  <div className="text-slate-700 dark:text-[#D1D4DC]">{tv.summary}</div>
+                                                  {(tv.parseErrors.length > 0 || tv.discrepancies.length > 0) && (
+                                                    <ul className="list-disc pl-4 space-y-0.5 text-[9.5px] text-slate-600 dark:text-[#B2B5BE]">
+                                                      {tv.parseErrors.slice(0, 3).map((pe, idx) => (
+                                                        <li key={`tv-pe-${idx}`}>
+                                                          <span className="font-mono font-semibold">[parse]</span> {pe}
+                                                        </li>
+                                                      ))}
+                                                      {tv.discrepancies.slice(0, 5).map((d, idx) => (
+                                                        <li key={`tv-d-${idx}`}>
+                                                          <span className="font-mono font-semibold">[{d.field}]</span> {d.detail}
+                                                        </li>
+                                                      ))}
+                                                    </ul>
+                                                  )}
+                                                </div>
+                                              );
+                                            })()}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+
+                                {(() => {
+                                  const hydratedTv =
+                                    tvReportById[strat.id] || strat.tvVerificationHistory?.[0]?.report;
+                                  if (parityResultById[strat.id] || !hydratedTv) return null;
+                                  return (
+                                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-slate-50 dark:bg-[#131722] space-y-1 text-[10px]">
+                                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[9.5px]">
+                                        <span className="uppercase font-semibold text-slate-600 dark:text-[#B2B5BE]">
+                                          Saved TradingView CSV Verification · v{hydratedTv.strategyVersion}
+                                        </span>
+                                        <span
+                                          className={`px-1.5 py-0.5 rounded font-semibold ${
+                                            hydratedTv.status === 'VERIFIED'
+                                              ? 'bg-[#089981]/15 text-[#089981]'
+                                              : hydratedTv.status === 'INCOMPLETE'
+                                                ? 'bg-[#F59E0B]/15 text-[#B45309] dark:text-[#FBBF24]'
+                                                : 'bg-[#F23645]/15 text-[#F23645]'
+                                          }`}
+                                        >
+                                          TV: {hydratedTv.status} (verified: {String(hydratedTv.tradingViewVerified)})
+                                        </span>
+                                      </div>
+                                      <div className="text-slate-700 dark:text-[#D1D4DC]">{hydratedTv.summary}</div>
+                                    </div>
+                                  );
+                                })()}
+
+                                {(() => {
+                                  const matchingRun = workflowRuns.find(
+                                    (r) =>
+                                      (r.strategyId && r.strategyId === strat.id) ||
+                                      (strat.sourceId && r.sourceId && r.sourceId === strat.sourceId),
+                                  );
+                                  if (!matchingRun && !onReviseWorkflowStage) return null;
+                                  const isHalted =
+                                    matchingRun &&
+                                    (matchingRun.status === 'BLOCKED' ||
+                                      matchingRun.status === 'FAILED' ||
+                                      matchingRun.status === 'CANCELLED');
+                                  return (
+                                    <div className="p-2.5 rounded border border-slate-200 dark:border-[#2A2E39] bg-slate-50/80 dark:bg-[#131722] space-y-2 text-[10.5px]">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="font-mono uppercase text-[10px] font-semibold text-slate-700 dark:text-[#D1D4DC]">
+                                          Multi-Agent Orchestration
+                                          {matchingRun
+                                            ? ` · ${matchingRun.completedStages.length}/8 stages · ${matchingRun.totalDurationMs}ms · ${matchingRun.totalTokens.totalTokens} tok`
+                                            : ''}
+                                        </div>
+                                        {matchingRun && (
+                                          <span
+                                            className={`font-mono text-[9.5px] px-1.5 py-0.5 rounded font-semibold ${
+                                              matchingRun.status === 'COMPLETED'
+                                                ? 'bg-[#089981]/15 text-[#089981]'
+                                                : matchingRun.status === 'RUNNING'
+                                                  ? 'bg-[#2962FF]/15 text-[#2962FF]'
+                                                  : 'bg-[#F23645]/15 text-[#F23645]'
+                                            }`}
+                                          >
+                                            {matchingRun.status} (S{matchingRun.currentStage})
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      {matchingRun?.failureReason && (
+                                        <div className="text-[10px] text-[#F23645]">
+                                          {matchingRun.failureReason}
+                                        </div>
+                                      )}
+
+                                      {matchingRun && matchingRun.agentInvocations.length > 0 && (
+                                        <div className="flex flex-wrap gap-1">
+                                          {matchingRun.agentInvocations.map((inv) => (
+                                            <span
+                                              key={inv.invocationId}
+                                              title={`${inv.agentLabel} · ${inv.model} · ${inv.durationMs}ms · ${inv.tokenUsage.totalTokens} tok · ${inv.decisionReason}`}
+                                              className={`font-mono text-[9.5px] px-1.5 py-0.5 rounded border ${
+                                                inv.status === 'completed'
+                                                  ? 'border-[#089981]/35 bg-[#089981]/10 text-[#089981]'
+                                                  : 'border-[#F23645]/35 bg-[#F23645]/10 text-[#F23645]'
+                                              }`}
+                                            >
+                                              S{inv.stage} {inv.agentId.split('_')[0]} · {inv.durationMs}ms
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {matchingRun?.status === 'RUNNING' && onCancelWorkflowRun && (
+                                          <button
+                                            type="button"
+                                            onClick={() => void onCancelWorkflowRun(matchingRun.id)}
+                                            className="px-2 py-0.5 rounded border border-[#F23645]/50 text-[#F23645] hover:bg-[#F23645] hover:text-white text-[10px] font-medium transition-colors"
+                                          >
+                                            Cancel Run
+                                          </button>
+                                        )}
+                                        {isHalted && matchingRun && onResumeWorkflowRun && (
+                                          <button
+                                            type="button"
+                                            disabled={resumingRunId === matchingRun.id}
+                                            onClick={async () => {
+                                              setResumingRunId(matchingRun.id);
+                                              setValidationErrorById((p) => {
+                                                const next = { ...p };
+                                                delete next[strat.id];
+                                                return next;
+                                              });
+                                              try {
+                                                await onResumeWorkflowRun(matchingRun.id, matchingRun.currentStage);
+                                              } catch (err) {
+                                                setValidationErrorById((p) => ({
+                                                  ...p,
+                                                  [strat.id]: err instanceof Error ? err.message : 'Resume failed.',
+                                                }));
+                                              } finally {
+                                                setResumingRunId(null);
+                                              }
+                                            }}
+                                            className="px-2 py-0.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] disabled:opacity-60 text-white text-[10px] font-medium transition-colors"
+                                          >
+                                            {resumingRunId === matchingRun.id
+                                              ? 'Resuming…'
+                                              : `Resume Stage ${matchingRun.currentStage}`}
+                                          </button>
+                                        )}
+                                        {onReviseWorkflowStage &&
+                                          (['03', '05', '06'] as AgentStageNumber[]).map((st) => {
+                                            const key = `${strat.id}:${st}`;
+                                            const labels: Record<string, string> = {
+                                              '03': 'Revise Stage 03 (Spec)',
+                                              '05': 'Recompile Stage 05 (Pine)',
+                                              '06': 'Re-audit Stage 06',
+                                            };
+                                            return (
+                                              <button
+                                                key={st}
+                                                type="button"
+                                                disabled={revisingStageKey === key}
+                                                onClick={async () => {
+                                                  setRevisingStageKey(key);
+                                                  setValidationErrorById((p) => {
+                                                    const next = { ...p };
+                                                    delete next[strat.id];
+                                                    return next;
+                                                  });
+                                                  try {
+                                                    await onReviseWorkflowStage(
+                                                      strat.id,
+                                                      st,
+                                                      revisionDraftById[strat.id]?.trim() || undefined,
+                                                    );
+                                                  } catch (err) {
+                                                    setValidationErrorById((p) => ({
+                                                      ...p,
+                                                      [strat.id]:
+                                                        err instanceof Error ? err.message : 'Stage revision failed.',
+                                                    }));
+                                                  } finally {
+                                                    setRevisingStageKey(null);
+                                                  }
+                                                }}
+                                                className="px-2 py-0.5 rounded border border-slate-300 dark:border-[#363A45] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] hover:text-[#2962FF] disabled:opacity-60 text-[10px] font-medium transition-colors"
+                                              >
+                                                {revisingStageKey === key ? 'Running…' : labels[st]}
+                                              </button>
+                                            );
+                                          })}
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
 
                                 {/* Stage 01: Operational Concept Definitions */}
                                 {opDefs.length > 0 && (

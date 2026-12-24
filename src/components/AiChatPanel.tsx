@@ -1,12 +1,15 @@
 import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Mic, Paperclip, Send, Square, TrendingUp, Volume2, VolumeX, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AgentStageNumber,
   ChatMessage,
   MarketAnalysisReport,
   SessionStatusSnapshot,
   Timeframe,
   TradingSettings,
   TradingStrategy,
+  WorkflowIntentTier,
+  WorkflowRun,
 } from '../types/trading';
 
 interface AiChatPanelProps {
@@ -24,10 +27,19 @@ interface AiChatPanelProps {
   onQuickUploadYouTube?: (url: string, extraNotes?: string, onProgress?: (step: string) => void) => Promise<void>;
   onViewBacktestOnChart?: (symbol: string, timeframe: Timeframe) => void;
   onWatchLiveReplay?: () => void;
+  onResumeWorkflow?: (runId: string, fromStage?: AgentStageNumber) => Promise<void>;
+  onCancelWorkflow?: (runId: string) => Promise<void>;
   autoTradeEnabled?: boolean;
   onToggleAutoTrade?: () => void;
   onClose?: () => void;
 }
+
+const INTENT_TIER_LABELS: Record<WorkflowIntentTier, string> = {
+  SIMPLE_CONVERSATIONAL: 'Conversational',
+  TRADER_METHODOLOGY_QA: 'Methodology Q&A',
+  TARGETED_REVISION: 'Targeted Revision',
+  FULL_STRATEGY_PIPELINE: '8-Agent Pipeline',
+};
 
 const YOUTUBE_URL_REGEX = /(https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?v=|shorts\/|live\/)|youtu\.be\/)[^\s]+)/i;
 
@@ -65,6 +77,7 @@ export function AiChatPanel({
   onQuickUploadYouTube,
   onViewBacktestOnChart,
   onWatchLiveReplay,
+  onResumeWorkflow,
   autoTradeEnabled = false,
   onToggleAutoTrade,
   onClose,
@@ -75,6 +88,7 @@ export function AiChatPanel({
   const [progressSteps, setProgressSteps] = useState<string[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
+  const [resumingRunId, setResumingRunId] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -553,117 +567,243 @@ export function AiChatPanel({
                 </div>
               )}
 
-              {msg.agentTrace && msg.agentTrace.length > 0 && (
-                <div className="w-full pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedTraces((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
-                    }
-                    className="inline-flex items-center gap-1 text-[11px] text-[#787B86] hover:text-[#131722] dark:hover:text-white transition-colors"
-                  >
-                    {expandedTraces[msg.id] ? (
-                      <ChevronDown className="w-3 h-3" />
-                    ) : (
-                      <ChevronRight className="w-3 h-3" />
-                    )}
-                    View analysis steps
-                  </button>
-                  {expandedTraces[msg.id] && (
-                    <div className="mt-1.5 pl-3 border-l border-[#E0E3EB] dark:border-[#2A2E39] space-y-2">
-                      {msg.agentTrace.map((step, idx) => (
-                        <div key={`${step.agent}-${idx}`} className="text-[11px] leading-snug">
-                          <span className="font-medium text-[#131722] dark:text-white">
-                            {step.agentLabel}:
-                          </span>{' '}
-                          <span className="text-[#787B86] dark:text-[#B2B5BE]">
-                            {cleanPlainText(step.finding)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
+              {msg.agentTrace && msg.agentTrace.length > 0 && (() => {
+                const wf: WorkflowRun | undefined = msg.workflowRun;
+                const tierLabel = wf
+                  ? INTENT_TIER_LABELS[wf.intentTier]
+                  : msg.intentTier
+                    ? INTENT_TIER_LABELS[msg.intentTier]
+                    : null;
+                const isHalted =
+                  wf && (wf.status === 'BLOCKED' || wf.status === 'FAILED' || wf.status === 'CANCELLED');
 
-              {msg.backtestSummary && (
-                <div className="w-full rounded-lg border border-[#2962FF]/35 bg-[#2962FF]/5 p-3 space-y-2 text-[11.5px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold text-[#131722] dark:text-white truncate">
-                      <TrendingUp className="w-3.5 h-3.5 text-[#2962FF] shrink-0" />
-                      <span className="truncate">
-                        Backtest · {msg.backtestSummary.symbol.split(':')[1] || msg.backtestSummary.symbol} ({msg.backtestSummary.timeframe.toUpperCase()})
+                return (
+                  <div className="w-full pt-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedTraces((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] text-[#787B86] hover:text-[#131722] dark:hover:text-white transition-colors"
+                      >
+                        {expandedTraces[msg.id] ? (
+                          <ChevronDown className="w-3 h-3" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3" />
+                        )}
+                        View analysis steps
+                      </button>
+                      {tierLabel && (
+                        <span className="text-[10px] font-mono text-[#787B86]">
+                          · {tierLabel}
+                        </span>
+                      )}
+                      {isHalted && wf && (
+                        <span className="text-[10px] font-mono text-[#F23645]">
+                          · {wf.status} at Stage {wf.currentStage}
+                        </span>
+                      )}
+                    </div>
+                    {expandedTraces[msg.id] && (
+                      <div className="mt-1.5 pl-3 border-l border-[#E0E3EB] dark:border-[#2A2E39] space-y-2">
+                        {wf && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#787B86] pb-1 border-b border-[#E0E3EB]/60 dark:border-[#2A2E39]">
+                            <span>
+                              {wf.completedStages.length}/8 stages · {wf.totalDurationMs}ms ·{' '}
+                              {wf.totalTokens.totalTokens} tok
+                              {wf.artifactFingerprints.specFingerprint
+                                ? ` · spec ${wf.artifactFingerprints.specFingerprint.slice(0, 8)}`
+                                : ''}
+                            </span>
+                            {isHalted && onResumeWorkflow && (
+                              <button
+                                type="button"
+                                disabled={resumingRunId === wf.id}
+                                onClick={async () => {
+                                  setResumingRunId(wf.id);
+                                  setErrorMsg(null);
+                                  try {
+                                    await onResumeWorkflow(wf.id, wf.currentStage);
+                                  } catch (err) {
+                                    setErrorMsg(
+                                      err instanceof Error ? err.message : 'Unable to resume workflow.',
+                                    );
+                                  } finally {
+                                    setResumingRunId(null);
+                                  }
+                                }}
+                                className="text-[#2962FF] hover:underline disabled:opacity-50"
+                              >
+                                {resumingRunId === wf.id
+                                  ? 'Resuming…'
+                                  : `Resume Stage ${wf.currentStage}`}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {msg.agentTrace.map((step, idx) => (
+                          <div key={`${step.agent}-${idx}`} className="text-[11px] leading-snug space-y-0.5">
+                            <div>
+                              {step.stage && (
+                                <span className="font-mono text-[10px] text-[#787B86] mr-1">
+                                  [S{step.stage}]
+                                </span>
+                              )}
+                              <span className="font-medium text-[#131722] dark:text-white">
+                                {step.agentLabel}:
+                              </span>{' '}
+                              <span
+                                className={
+                                  step.status === 'blocked'
+                                    ? 'text-[#F23645]'
+                                    : 'text-[#787B86] dark:text-[#B2B5BE]'
+                                }
+                              >
+                                {cleanPlainText(step.finding)}
+                              </span>
+                            </div>
+                            {(step.invocationId || step.durationMs !== undefined || step.model) && (
+                              <div className="text-[9.5px] font-mono text-[#787B86]/80">
+                                {[
+                                  step.model,
+                                  step.durationMs !== undefined ? `${step.durationMs}ms` : null,
+                                  step.totalTokens !== undefined ? `${step.totalTokens} tok` : null,
+                                  step.invocationId,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {msg.backtestSummary && (() => {
+                const bs = msg.backtestSummary;
+                const isNonExecuted =
+                  bs.status === 'BLOCKED' || bs.status === 'FAILED' || bs.status === 'INSUFFICIENT_DATA';
+                return (
+                  <div
+                    className={`w-full rounded-lg border p-3 space-y-2 text-[11.5px] ${
+                      isNonExecuted
+                        ? 'border-[#F23645]/40 bg-[#F23645]/5'
+                        : 'border-[#2962FF]/35 bg-[#2962FF]/5'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 font-semibold text-[#131722] dark:text-white truncate">
+                        <TrendingUp
+                          className={`w-3.5 h-3.5 shrink-0 ${
+                            isNonExecuted ? 'text-[#F23645]' : 'text-[#2962FF]'
+                          }`}
+                        />
+                        <span className="truncate">
+                          Backtest · {bs.symbol.split(':')[1] || bs.symbol} ({bs.timeframe.toUpperCase()})
+                        </span>
+                      </div>
+                      <span
+                        className={`text-[10px] font-mono font-semibold uppercase shrink-0 ${
+                          isNonExecuted
+                            ? 'text-[#F23645]'
+                            : bs.verdict === 'RELIABLE'
+                              ? 'text-[#089981]'
+                              : bs.verdict === 'MODERATE'
+                                ? 'text-[#D97706]'
+                                : 'text-[#F23645]'
+                        }`}
+                      >
+                        {bs.status === 'BLOCKED'
+                          ? 'BLOCKED'
+                          : bs.status === 'INSUFFICIENT_DATA'
+                            ? 'NO DATA'
+                            : bs.status === 'FAILED'
+                              ? 'FAILED'
+                              : bs.verdict.replace('_', ' ')}
                       </span>
                     </div>
-                    <span
-                      className={`text-[10px] font-mono font-semibold uppercase shrink-0 ${
-                        msg.backtestSummary.verdict === 'RELIABLE'
-                          ? 'text-[#089981]'
-                          : msg.backtestSummary.verdict === 'MODERATE'
-                            ? 'text-[#D97706]'
-                            : 'text-[#F23645]'
-                      }`}
-                    >
-                      {msg.backtestSummary.verdict.replace('_', ' ')}
-                    </span>
-                  </div>
-                  {(msg.backtestSummary.windowStart || msg.backtestSummary.windowEnd) && (
-                    <div className="text-[10.5px] font-mono text-[#787B86]">
-                      {msg.backtestSummary.windowStart} to {msg.backtestSummary.windowEnd}
-                    </div>
-                  )}
-                  <div className="grid grid-cols-4 gap-1.5 font-mono tabular-nums text-[11px] text-[#131722] dark:text-[#D1D4DC]">
-                    <div>
-                      <div className="text-[9.5px] text-[#787B86]">WIN</div>
-                      <div className={msg.backtestSummary.winRate >= 50 ? 'text-[#089981] font-semibold' : 'text-[#F23645] font-semibold'}>
-                        {msg.backtestSummary.winRate}%
+                    {(bs.windowStart || bs.windowEnd || bs.initialCapital) && (
+                      <div className="text-[10.5px] font-mono text-[#787B86] flex flex-wrap items-center gap-x-2">
+                        {bs.windowStart && bs.windowEnd && (
+                          <span>
+                            {bs.windowStart} to {bs.windowEnd}
+                          </span>
+                        )}
+                        {bs.initialCapital && (
+                          <span>
+                            · ${bs.initialCapital.toLocaleString()}
+                            {bs.riskPerTradePct ? ` · ${bs.riskPerTradePct}% risk` : ''}
+                          </span>
+                        )}
                       </div>
-                    </div>
-                    <div>
-                      <div className="text-[9.5px] text-[#787B86]">RET</div>
-                      <div className={msg.backtestSummary.totalReturnPct >= 0 ? 'text-[#089981] font-semibold' : 'text-[#F23645] font-semibold'}>
-                        {msg.backtestSummary.totalReturnPct >= 0 ? '+' : ''}
-                        {msg.backtestSummary.totalReturnPct}%
+                    )}
+                    {isNonExecuted ? (
+                      <div className="text-[11px] text-[#131722] dark:text-[#D1D4DC] leading-snug">
+                        {bs.verdictReason}
                       </div>
-                    </div>
-                    <div>
-                      <div className="text-[9.5px] text-[#787B86]">PF</div>
-                      <div className="font-semibold">{msg.backtestSummary.profitFactor}</div>
-                    </div>
-                    <div>
-                      <div className="text-[9.5px] text-[#787B86]">TRADES</div>
-                      <div className="font-semibold">{msg.backtestSummary.totalTrades}</div>
-                    </div>
+                    ) : (
+                      <>
+                        <div className="grid grid-cols-4 gap-1.5 font-mono tabular-nums text-[11px] text-[#131722] dark:text-[#D1D4DC]">
+                          <div>
+                            <div className="text-[9.5px] text-[#787B86]">WIN</div>
+                            <div className={bs.winRate >= 50 ? 'text-[#089981] font-semibold' : 'text-[#F23645] font-semibold'}>
+                              {bs.winRate}%
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[9.5px] text-[#787B86]">RET</div>
+                            <div className={bs.totalReturnPct >= 0 ? 'text-[#089981] font-semibold' : 'text-[#F23645] font-semibold'}>
+                              {bs.totalReturnPct >= 0 ? '+' : ''}
+                              {bs.totalReturnPct}%
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-[9.5px] text-[#787B86]">PF</div>
+                            <div className="font-semibold">{bs.profitFactor}</div>
+                          </div>
+                          <div>
+                            <div className="text-[9.5px] text-[#787B86]">TRADES</div>
+                            <div className="font-semibold">{bs.totalTrades}</div>
+                          </div>
+                        </div>
+                        {bs.htfDataStatus && (
+                          <div className="text-[10px] font-mono text-[#787B86]">
+                            HTF: {bs.htfDataStatus.detail}
+                          </div>
+                        )}
+                        {(onViewBacktestOnChart || onWatchLiveReplay) && (
+                          <div className="flex items-center gap-1.5 mt-1">
+                            {onWatchLiveReplay && (
+                              <button
+                                type="button"
+                                onClick={onWatchLiveReplay}
+                                className="flex-1 py-1.5 rounded bg-[#089981] hover:bg-[#07806c] text-white text-[11px] font-medium transition-colors"
+                              >
+                                Watch Live Replay
+                              </button>
+                            )}
+                            {onViewBacktestOnChart && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onViewBacktestOnChart(bs.symbol, bs.timeframe)
+                                }
+                                className="flex-1 py-1.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[11px] font-medium transition-colors"
+                              >
+                                Inspect Trades
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
                   </div>
-                  {(onViewBacktestOnChart || onWatchLiveReplay) && (
-                    <div className="flex items-center gap-1.5 mt-1">
-                      {onWatchLiveReplay && (
-                        <button
-                          type="button"
-                          onClick={onWatchLiveReplay}
-                          className="flex-1 py-1.5 rounded bg-[#089981] hover:bg-[#07806c] text-white text-[11px] font-medium transition-colors"
-                        >
-                          Watch Live Replay
-                        </button>
-                      )}
-                      {onViewBacktestOnChart && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onViewBacktestOnChart(
-                              msg.backtestSummary!.symbol,
-                              msg.backtestSummary!.timeframe,
-                            )
-                          }
-                          className="flex-1 py-1.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[11px] font-medium transition-colors"
-                        >
-                          Inspect Trades
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+                );
+              })()}
 
               {msg.tradeTicket && msg.tradeTicket.executed && msg.tradeTicket.trade && (
                 <div className="w-full rounded-lg border border-[#089981]/35 bg-[#089981]/5 p-3 space-y-1.5 text-[12px]">

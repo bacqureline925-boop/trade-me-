@@ -1,8 +1,10 @@
 import {
   Activity,
+  Check,
   ChevronDown,
   ChevronUp,
   Code2,
+  Copy,
   FlaskConical,
   Loader2,
   Play,
@@ -103,6 +105,7 @@ export function BottomTradingDock({
   onCloseTrade,
 }: BottomTradingDockProps) {
   const [pineCode, setPineCode] = useState(DEFAULT_PINE);
+  const [pineCopied, setPineCopied] = useState(false);
   const [pineStatus, setPineStatus] = useState<string | null>(null);
   const [pineError, setPineError] = useState<string | null>(null);
   const [rectifyNotes, setRectifyNotes] = useState('');
@@ -311,6 +314,27 @@ export function BottomTradingDock({
                     className="px-2 py-1 text-xs rounded border border-slate-300 dark:border-[#363A45] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] whitespace-nowrap disabled:opacity-45"
                   >
                     Template
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!pineCode.trim()}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(pineCode);
+                        setPineCopied(true);
+                        setTimeout(() => setPineCopied(false), 1800);
+                      } catch {
+                        // ignore clipboard permission fallback
+                      }
+                    }}
+                    className="px-2 py-1 text-xs rounded border border-slate-300 dark:border-[#363A45] bg-white dark:bg-[#1E222D] text-slate-700 dark:text-[#D1D4DC] hover:border-[#2962FF] flex items-center gap-1 whitespace-nowrap disabled:opacity-45"
+                  >
+                    {pineCopied ? (
+                      <Check className="w-3 h-3 text-[#089981]" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    {pineCopied ? 'Copied' : 'Copy Pine'}
                   </button>
                   <button
                     type="button"

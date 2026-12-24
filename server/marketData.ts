@@ -1499,6 +1499,7 @@ export async function fetchTwelveDataBars(
   twelveSymbol: string,
   tf: Timeframe,
   pricescale: number,
+  options?: { startDate?: string; endDate?: string; outputsizeOverride?: number },
 ): Promise<OHLCVBar[] | null> {
   if (Date.now() < twelveDataRateLimitedUntil) {
     return null;
@@ -1510,12 +1511,15 @@ export async function fetchTwelveDataBars(
     process.env.VITE_TWELVEDATA_API_KEY ||
     'demo';
   const cfg = getTwelveDataIntervalConfig(tf);
+  const effectiveOutputsize = Math.max(cfg.outputsize, Math.min(5000, options?.outputsizeOverride || cfg.outputsize));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4500);
+  const timer = setTimeout(() => controller.abort(), 5500);
   try {
+    const startParam = options?.startDate ? `&start_date=${encodeURIComponent(options.startDate)}` : '';
+    const endParam = options?.endDate ? `&end_date=${encodeURIComponent(options.endDate)}` : '';
     const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(
       twelveSymbol,
-    )}&interval=${cfg.interval}&outputsize=${cfg.outputsize}&order=ASC&timezone=UTC&apikey=${encodeURIComponent(
+    )}&interval=${cfg.interval}&outputsize=${effectiveOutputsize}&order=ASC&timezone=UTC${startParam}${endParam}&apikey=${encodeURIComponent(
       apiKey,
     )}`;
     const res = await fetch(url, {
@@ -1728,9 +1732,11 @@ function sanitizeCandleBars(bars: OHLCVBar[], meta: TradingViewSymbolMeta, tf: T
 export async function getTwoMonthBars(
   symbolQuery: string,
   tf: Timeframe,
+  options?: { startDate?: string; endDate?: string },
 ): Promise<{ meta: TradingViewSymbolMeta; bars: OHLCVBar[]; dataSource: 'live_feed' | 'historical_model' }> {
   const meta = findSymbolMeta(symbolQuery);
-  const cacheKey = `${meta.symbol}:${tf}`;
+  const reqStartSec = options?.startDate ? Math.floor(Date.parse(`${options.startDate}T00:00:00Z`) / 1000) : null;
+  const cacheKey = reqStartSec ? `${meta.symbol}:${tf}:${options?.startDate}` : `${meta.symbol}:${tf}`;
   const cached = seriesCache.get(cacheKey);
   const ttl = cached?.dataSource === 'historical_model' ? 5000 : CACHE_TTL_MS;
   if (cached && Date.now() - cached.fetchedAt < ttl) {
@@ -1744,18 +1750,55 @@ export async function getTwoMonthBars(
   const isLongTf = tf === '3M' || tf === '6M' || tf === '12M';
   const minAcceptedBars = isLongTf ? 4 : 10;
 
+  let outputsizeOverride: number | undefined;
+  if (reqStartSec && Number.isFinite(reqStartSec)) {
+    const stepSec = Math.max(60, resolutionStepSeconds(tf));
+    const spanSec = Math.max(86400, Math.floor(Date.now() / 1000) - reqStartSec + 7 * 86400);
+    outputsizeOverride = Math.min(5000, Math.max(500, Math.ceil(spanSec / stepSec)));
+  }
+
   let liveBars: OHLCVBar[] | null = null;
   // 1. Primary: TwelveData API (institutional high-resolution time series)
   if (twelveSymbol) {
-    liveBars = await fetchTwelveDataBars(twelveSymbol, tf, meta.pricescale);
+    liveBars = await fetchTwelveDataBars(twelveSymbol, tf, meta.pricescale, {
+      startDate: options?.startDate,
+      endDate: options?.endDate,
+      outputsizeOverride,
+    });
   }
+
+  const needsEarlierCoverage = Boolean(
+    reqStartSec &&
+      Number.isFinite(reqStartSec) &&
+      (!liveBars || liveBars.length < minAcceptedBars || liveBars[0].time > reqStartSec + 14 * 86400),
+  );
+
   // 2. Secondary: Binance API (for crypto pairs)
-  if ((!liveBars || liveBars.length < minAcceptedBars) && binancePair) {
-    liveBars = await fetchBinanceKlines(binancePair, tf, meta.pricescale);
+  if ((!liveBars || liveBars.length < minAcceptedBars || needsEarlierCoverage) && binancePair) {
+    const binBars = await fetchBinanceKlines(binancePair, tf, meta.pricescale);
+    if (
+      binBars &&
+      binBars.length >= minAcceptedBars &&
+      (!liveBars || liveBars.length < minAcceptedBars || binBars[0].time < liveBars[0].time)
+    ) {
+      liveBars = binBars;
+    }
   }
-  // 3. Tertiary: Yahoo Finance API
-  if ((!liveBars || liveBars.length < minAcceptedBars) && yahooTicker) {
-    liveBars = await fetchYahooBars(yahooTicker, tf, meta.pricescale);
+  // 3. Tertiary: Yahoo Finance API (up to 730d on 1h/4h, 1998+ on 1d/1w/1M)
+  if (
+    (!liveBars ||
+      liveBars.length < minAcceptedBars ||
+      (reqStartSec && liveBars[0].time > reqStartSec + 14 * 86400)) &&
+    yahooTicker
+  ) {
+    const yBars = await fetchYahooBars(yahooTicker, tf, meta.pricescale);
+    if (
+      yBars &&
+      yBars.length >= minAcceptedBars &&
+      (!liveBars || liveBars.length < minAcceptedBars || yBars[0].time < liveBars[0].time)
+    ) {
+      liveBars = yBars;
+    }
   }
 
   if (liveBars && liveBars.length >= minAcceptedBars) {

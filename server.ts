@@ -13,9 +13,25 @@ import {
   comprehendPineScriptWithGemini,
   generateOrRectifyPineWithGemini,
   generateStrategyFromMarketAnalysis,
+  getGeminiVideoCapabilities,
   synthesizeSpeechWithGemini,
   transcribeAudioWithGemini,
+  type ExtractedKnowledgeOutput,
 } from './server/geminiService';
+import { requireFirebaseAuth, verifyOptionalAnalyzeRequestAuth } from './server/authMiddleware';
+import {
+  cancelIngestionJob,
+  createJobRecord,
+  findOrCreateIdempotentJob,
+  getEvidenceCacheStats,
+  getIngestionJob,
+  hydrateJobFromCloudCheckpoints,
+  isAbortError,
+  isJobExecutionLocked,
+  listIngestionJobs,
+  startAsyncIngestionJob,
+  type CloudCheckpointsHydrationInput,
+} from './server/videoIngestion';
 import {
   TRADINGVIEW_SYMBOLS,
   analyzeTwoMonthMarket,
@@ -33,27 +49,54 @@ import {
   searchSymbolsLive,
 } from './server/marketData';
 import { runOrchestratedChatTurn, sanitizeAiPlainText } from './server/multiAgentOrchestrator';
+import { classifyRequestIntent } from './server/phase2cAgents';
+import { auditPineScriptAgainstIR } from './server/pineAuditor';
 import {
   buildVisualSpecForStrategy,
   compilePineScriptToStrategy,
+  generateCanonicalPineV6,
   generatePineScriptFromStrategy,
 } from './server/pineInterpreter';
+import { runDeterministicParityTest } from './server/pineParityEvaluator';
+import { MAX_TV_CSV_CHARS, verifyAgainstTradingViewCsv } from './server/tradingViewVerifier';
+import {
+  cancelWorkflowRun,
+  executeSequentialWorkflowPipeline,
+  getWorkflowRunById,
+  listWorkflowRunsForOwner,
+  resumeWorkflowRun,
+} from './server/workflowManager';
 import { REGION_PRESETS, getSessionStatusSnapshot } from './server/sessions';
+import {
+  buildCanonicalStrategyIR,
+  normalizeMintick,
+} from './src/lib/canonicalStrategyIR';
 import {
   evaluateStrategyOnVisibleBars,
   validateStrategyCausalityAndSequence,
 } from './src/lib/strategyExecutor';
+import {
+  interpretNaturalLanguageBacktestRequest,
+  matchSymbolInNaturalLanguage,
+  resolveUnifiedBacktestConfig,
+} from './src/lib/backtestConfig';
+import { DEFAULT_TRADING_SETTINGS } from './src/lib/firestoreStore';
 import type {
+  AgentStageNumber,
   BacktestResult,
   ChartControlAction,
   ChartIndicatorInstance,
+  ExecutionAssumptions,
+  OHLCVBar,
   Timeframe,
   TradeRecord,
   TraderBehaviorProfile,
   TraderBehaviorReport,
+  TraderMethodologyProfile,
   TraderProfile,
   TradingSettings,
   TradingStrategy,
+  WorkflowRun,
 } from './src/types/trading';
 
 const app = express();
@@ -190,6 +233,313 @@ app.post('/api/knowledge/upload/init', (req, res) => {
   });
 
   res.json({ uploadId, fileName: safeName });
+});
+
+// Phase 3A.1.2 / 3A.2: Gemini Video Capabilities & Non-PII Cache Counters
+app.get('/api/knowledge/capabilities', (_req, res) => {
+  const capabilities = getGeminiVideoCapabilities();
+  const rawCache = getEvidenceCacheStats();
+  // Do not expose raw source cache keys to unauthenticated callers
+  res.json({
+    capabilities,
+    cache: {
+      entries: rawCache.entries,
+      totalHits: rawCache.totalHits,
+    },
+  });
+});
+
+function serializeJobSummary(job: ReturnType<typeof getIngestionJob>) {
+  if (!job) return null;
+  return {
+    id: job.id,
+    ownerId: job.ownerId,
+    idempotencyKey: job.idempotencyKey,
+    sourceType: job.sourceType,
+    sourceRef: job.sourceRef,
+    title: job.title,
+    status: job.status,
+    progressPct: job.progressPct,
+    currentStep: job.currentStep,
+    error: job.error,
+    metrics: job.metrics,
+    checkpoints: {
+      hasOverview: Boolean(job.checkpoints.overview),
+      durationSeconds: job.checkpoints.overview?.duration_seconds,
+      plannedSegmentCount: job.checkpoints.plannedWindows.length,
+      completedSegmentIndices: Object.keys(job.checkpoints.completedSegments).map(Number).sort((a, b) => a - b),
+      failedSegments: job.checkpoints.failedSegments,
+      conflictCount: job.checkpoints.consolidated?.conflicts.length ?? 0,
+      segmentCoveragePct: job.checkpoints.consolidated?.segmentCoveragePct ?? 0,
+      fallbackAttempts: job.checkpoints.fallbackAttempts,
+    },
+    hasResult: Boolean(job.result),
+    result: job.result,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    completedAt: job.completedAt,
+  };
+}
+
+function serializeCloudJobCheckpoint(job: NonNullable<ReturnType<typeof getIngestionJob>>) {
+  return {
+    id: job.id,
+    idempotencyKey: job.idempotencyKey,
+    sourceType: job.sourceType,
+    sourceRef: job.sourceRef,
+    title: job.title,
+    status: job.status,
+    progressPct: job.progressPct,
+    currentStep: job.currentStep,
+    error: job.error,
+    checkpoints: {
+      overview: job.checkpoints.overview,
+      plannedWindows: job.checkpoints.plannedWindows,
+      durationSeconds: job.checkpoints.overview?.duration_seconds ?? 0,
+      plannedSegmentCount: job.checkpoints.plannedWindows.length,
+      completedSegmentIndices: Object.keys(job.checkpoints.completedSegments).map(Number).sort((a, b) => a - b),
+      segmentCoveragePct: job.checkpoints.consolidated?.segmentCoveragePct ?? 0,
+      conflictCount: job.checkpoints.consolidated?.conflicts.length ?? 0,
+    },
+    metrics: job.metrics,
+  };
+}
+
+// Phase 3A.2: Start an async checkpointed ingestion job (strictly authenticated via verified Firebase ID token)
+app.post('/api/knowledge/jobs', requireFirebaseAuth, (req, res) => {
+  const ownerId = req.verifiedAuth!.uid;
+  const body = (req.body || {}) as {
+    sourceType?: 'pdf' | 'book' | 'youtube' | 'notes';
+    sourceRef?: string;
+    title?: string;
+    textContent?: string;
+    uploadId?: string;
+    idempotencyKey?: string;
+    bypassCache?: boolean;
+    maxSegmentSec?: number;
+    overlapSec?: number;
+  };
+  const idempotencyKey = String(req.headers['idempotency-key'] || body.idempotencyKey || '')
+    .trim()
+    .slice(0, 160);
+  const sourceType = body.sourceType;
+  const sourceRef = String(body.sourceRef || '').trim();
+  if (!sourceType || !['pdf', 'book', 'youtube', 'notes'].includes(sourceType) || !sourceRef) {
+    res.status(400).json({ error: 'Valid sourceType and sourceRef are required.' });
+    return;
+  }
+
+  let resolvedFilePath: string | undefined;
+  let resolvedSize: number | undefined;
+  let resolvedMime: string | undefined;
+  let resolvedName: string | undefined;
+  if (body.uploadId) {
+    const entry = uploadRegistry.get(String(body.uploadId));
+    if (!entry || !fs.existsSync(entry.filePath)) {
+      res.status(404).json({ error: 'Uploaded file session not found or expired.' });
+      return;
+    }
+    resolvedFilePath = entry.filePath;
+    resolvedSize = entry.receivedBytes;
+    resolvedMime = entry.mimeType;
+    resolvedName = entry.fileName;
+  }
+
+  const { job, deduplicated } = findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
+    ownerId,
+    idempotencyKey: idempotencyKey || undefined,
+    sourceType,
+    sourceRef,
+    title: body.title ? String(body.title).slice(0, 180) : undefined,
+    textContent: body.textContent ? String(body.textContent) : undefined,
+  });
+
+  if (deduplicated) {
+    res.status(200).json({
+      jobId: job.id,
+      status: job.status,
+      deduplicated: true,
+      job: serializeJobSummary(job),
+    });
+    return;
+  }
+
+  startAsyncIngestionJob(job, async (activeJob) => {
+    try {
+      const extracted = await analyzeKnowledgeSource({
+        sourceType,
+        title: activeJob.title,
+        sourceRef,
+        textContent: activeJob.textContent,
+        filePath: resolvedFilePath,
+        fileSizeBytes: resolvedSize,
+        fileMimeType: resolvedMime,
+        fileName: resolvedName,
+        ownerId,
+        bypassCache: Boolean(body.bypassCache),
+        jobRecord: activeJob,
+        maxSegmentSec: typeof body.maxSegmentSec === 'number' ? body.maxSegmentSec : undefined,
+        overlapSec: typeof body.overlapSec === 'number' ? body.overlapSec : undefined,
+        onProgress: (step) => {
+          activeJob.currentStep = step;
+          activeJob.updatedAt = new Date().toISOString();
+        },
+      });
+      activeJob.result = extracted;
+      if (activeJob.status !== 'partial' && activeJob.status !== 'cancelled') {
+        activeJob.status = 'completed';
+        activeJob.progressPct = 100;
+        activeJob.completedAt = new Date().toISOString();
+      }
+      return activeJob;
+    } catch (err) {
+      if (isAbortError(err)) {
+        activeJob.status = 'cancelled';
+        return activeJob;
+      }
+      activeJob.status =
+        Object.keys(activeJob.checkpoints.completedSegments).length > 0 ? 'partial' : 'failed';
+      activeJob.error = err instanceof Error ? err.message : String(err);
+      return activeJob;
+    }
+  });
+
+  res.status(202).json({
+    jobId: job.id,
+    status: job.status,
+    deduplicated: false,
+    job: serializeJobSummary(job),
+  });
+});
+
+// Phase 3A.2: List owner-scoped ingestion jobs (strictly verified uid)
+app.get('/api/knowledge/jobs', requireFirebaseAuth, (req, res) => {
+  const ownerId = req.verifiedAuth!.uid;
+  const jobs = listIngestionJobs(ownerId).map((j) => serializeJobSummary(j));
+  res.json({ jobs });
+});
+
+// Phase 3A.2: Poll ingestion job status, checkpoints, metrics & result (strictly verified uid)
+app.get('/api/knowledge/jobs/:id', requireFirebaseAuth, (req, res) => {
+  const ownerId = req.verifiedAuth!.uid;
+  const job = getIngestionJob<ExtractedKnowledgeOutput>(String(req.params.id), ownerId);
+  if (!job) {
+    res.status(404).json({ error: 'Ingestion job not found for this authenticated user.' });
+    return;
+  }
+  res.json({ job: serializeJobSummary(job) });
+});
+
+// Phase 3A.2: Retrieve owner-scoped checkpointed segment evidence artifacts
+app.get('/api/knowledge/jobs/:id/artifacts', requireFirebaseAuth, (req, res) => {
+  const ownerId = req.verifiedAuth!.uid;
+  const job = getIngestionJob<ExtractedKnowledgeOutput>(String(req.params.id), ownerId);
+  if (!job) {
+    res.status(404).json({ error: 'Ingestion job not found for this authenticated user.' });
+    return;
+  }
+  res.json({
+    jobId: job.id,
+    ownerId: job.ownerId,
+    plannedWindows: job.checkpoints.plannedWindows,
+    completedSegments: job.checkpoints.completedSegments,
+    conflicts: job.checkpoints.consolidated?.conflicts ?? [],
+  });
+});
+
+// Phase 3A.2: Cancel active ingestion job (strictly verified uid)
+app.post('/api/knowledge/jobs/:id/cancel', requireFirebaseAuth, (req, res) => {
+  const ownerId = req.verifiedAuth!.uid;
+  const job = cancelIngestionJob(String(req.params.id), ownerId);
+  if (!job) {
+    res.status(404).json({ error: 'Ingestion job not found for this authenticated user.' });
+    return;
+  }
+  res.json({ job: serializeJobSummary(job) });
+});
+
+// Phase 3A.2: Resume a partial, failed, or cancelled job from local or cloud checkpoint (strictly verified uid + execution lock)
+app.post('/api/knowledge/jobs/:id/resume', requireFirebaseAuth, (req, res) => {
+  const ownerId = req.verifiedAuth!.uid;
+  const reqId = String(req.params.id);
+  const body = (req.body || {}) as {
+    cloudJob?: {
+      sourceType?: 'pdf' | 'book' | 'youtube' | 'notes';
+      sourceRef?: string;
+      title?: string;
+      textContent?: string;
+      idempotencyKey?: string;
+    };
+    cloudCheckpoints?: CloudCheckpointsHydrationInput;
+  };
+  let job = getIngestionJob<ExtractedKnowledgeOutput>(reqId, ownerId);
+  if (!job && body.cloudJob?.sourceType && body.cloudJob?.sourceRef) {
+    job = createJobRecord<ExtractedKnowledgeOutput>({
+      id: reqId,
+      ownerId,
+      idempotencyKey: body.cloudJob.idempotencyKey,
+      sourceType: body.cloudJob.sourceType,
+      sourceRef: body.cloudJob.sourceRef,
+      title: body.cloudJob.title,
+      textContent: body.cloudJob.textContent,
+    });
+  }
+  if (!job) {
+    res.status(404).json({ error: 'Ingestion job not found for this authenticated user.' });
+    return;
+  }
+  if (body.cloudCheckpoints) {
+    hydrateJobFromCloudCheckpoints(job, body.cloudCheckpoints);
+  }
+  if (job.status === 'completed') {
+    res.json({ job: serializeJobSummary(job), resumed: false });
+    return;
+  }
+  if (isJobExecutionLocked(job.id)) {
+    res.status(409).json({
+      error: 'Ingestion job is already actively processing.',
+      resumed: false,
+      inProgress: true,
+      job: serializeJobSummary(job),
+    });
+    return;
+  }
+  job.status = 'queued';
+  job.error = undefined;
+  job.currentStep = `Resuming from checkpoint (${Object.keys(job.checkpoints.completedSegments).length}/${job.checkpoints.plannedWindows.length} segment(s) retained)...`;
+  job.updatedAt = new Date().toISOString();
+
+  startAsyncIngestionJob(job, async (activeJob) => {
+    try {
+      const extracted = await analyzeKnowledgeSource({
+        sourceType: activeJob.sourceType,
+        title: activeJob.title,
+        sourceRef: activeJob.sourceRef,
+        textContent: activeJob.textContent,
+        ownerId,
+        bypassCache: true,
+        jobRecord: activeJob,
+      });
+      activeJob.result = extracted;
+      if (activeJob.status !== 'partial' && activeJob.status !== 'cancelled') {
+        activeJob.status = 'completed';
+        activeJob.progressPct = 100;
+        activeJob.completedAt = new Date().toISOString();
+      }
+      return activeJob;
+    } catch (err) {
+      if (isAbortError(err)) {
+        activeJob.status = 'cancelled';
+        return activeJob;
+      }
+      activeJob.status =
+        Object.keys(activeJob.checkpoints.completedSegments).length > 0 ? 'partial' : 'failed';
+      activeJob.error = err instanceof Error ? err.message : String(err);
+      return activeJob;
+    }
+  });
+
+  res.status(202).json({ resumed: true, job: serializeJobSummary(job) });
 });
 
 // 1. TradingView UDF-Compliant Datafeed Endpoints
@@ -525,6 +875,12 @@ app.get('/api/location/detect', async (req, res) => {
 app.post('/api/knowledge/analyze', async (req, res) => {
   let uploadIdToClean: string | null = null;
   try {
+    const authResult = await verifyOptionalAnalyzeRequestAuth(req);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    const verifiedOwnerId = authResult.ownerId;
     const {
       sourceType,
       title,
@@ -536,6 +892,12 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       fileName,
       uploadId,
       fileSizeBytes,
+      symbol: reqSymbol,
+      traders: reqTraders,
+      settings: reqSettings,
+      idempotencyKey,
+      jobId: reqJobId,
+      cloudCheckpoints,
     } = req.body as {
       sourceType: 'pdf' | 'book' | 'youtube' | 'notes';
       title?: string;
@@ -547,6 +909,13 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       fileName?: string;
       uploadId?: string;
       fileSizeBytes?: number;
+      ownerId?: string;
+      symbol?: string;
+      traders?: TraderMethodologyProfile[];
+      settings?: TradingSettings;
+      idempotencyKey?: string;
+      jobId?: string;
+      cloudCheckpoints?: CloudCheckpointsHydrationInput;
     };
     if (!sourceType || !sourceRef) {
       res.status(400).json({ error: 'sourceType and sourceRef are required.' });
@@ -571,6 +940,22 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       resolvedName = resolvedName || entry.fileName;
     }
 
+    const activeJob =
+      verifiedOwnerId !== 'guest'
+        ? findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
+            id: reqJobId,
+            ownerId: verifiedOwnerId,
+            idempotencyKey,
+            sourceType,
+            sourceRef,
+            title,
+            textContent,
+          }).job
+        : undefined;
+    if (activeJob && cloudCheckpoints) {
+      hydrateJobFromCloudCheckpoints(activeJob, cloudCheckpoints);
+    }
+
     const extracted = await analyzeKnowledgeSource({
       sourceType,
       title,
@@ -582,22 +967,63 @@ app.post('/api/knowledge/analyze', async (req, res) => {
       fileName: resolvedName,
       filePath: resolvedFilePath,
       fileSizeBytes: resolvedSize,
+      ownerId: verifiedOwnerId,
+      jobRecord: activeJob,
     });
-    const pineScript = generatePineScriptFromStrategy({
+    const previewStrat: TradingStrategy = {
       id: 'preview',
+      ownerId: verifiedOwnerId,
       docId: '',
       sourceLabel: extracted.document.title,
       isActive: true,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       ...extracted.strategy,
-    });
+    };
+    const pineScript = generatePineScriptFromStrategy(previewStrat);
+
+    const wfSymbol = reqSymbol || extracted.strategy.preferredSymbols?.[0] || 'FX_IDC:EURUSD';
+    const wfTf = extracted.strategy.timeframe || '1h';
+    let workflowRun: WorkflowRun | undefined;
+    try {
+      const { bars } = await getTwoMonthBars(wfSymbol, wfTf);
+      const wfRes = await executeSequentialWorkflowPipeline({
+        ownerId: verifiedOwnerId,
+        idempotencyKey,
+        message: `Analyze and compile ${extracted.document.title}`,
+        symbol: wfSymbol,
+        timeframe: wfTf,
+        strategy: { ...previewStrat, pineScript },
+        traders: Array.isArray(reqTraders) ? reqTraders : undefined,
+        bars,
+        settings: reqSettings || {
+          maxTradesPerDay: 3,
+          tradingFrequency: 'intraday',
+          allowedMarkets: ['stocks', 'crypto', 'forex', 'futures'],
+          allowedSymbols: [],
+          region: 'America/New_York',
+          timezone: 'America/New_York',
+          activeSessions: ['london', 'new_york'],
+          enforceSessionSchedule: true,
+          riskPerTradePct: 1,
+        },
+        sourceType,
+        sourceLabel: extracted.document.title,
+        rawNotes: textContent,
+        forceFullPipeline: true,
+      });
+      workflowRun = wfRes.workflowRun;
+    } catch {
+      // Do not fail document extraction if verification telemetry lookup errors
+    }
+
     res.json({
       ...extracted,
       strategy: {
         ...extracted.strategy,
         pineScript,
       },
+      workflowRun,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Knowledge extraction failed.';
@@ -626,89 +1052,36 @@ app.post('/api/strategy/from-market', async (req, res) => {
   }
 });
 
-// Helper: detect natural-language backtest request & extract optional date/timeframe
-function detectChatBacktestRequest(
-  message: string,
-  fallbackTf: Timeframe,
-): { shouldRun: boolean; timeframe: Timeframe; startDate?: string; endDate?: string } {
-  const lower = message.toLowerCase();
-  const negated =
-    /\b(don't|do not|never|stop|cancel|exit|without)\s+(?:\w+\s+){0,2}(back\s?test|backtesting|replay)\b/i.test(
-      lower,
-    );
-  const shouldRun =
-    !negated &&
-    (/\b(do|run|execute|perform|start|trigger|begin|launch|show|give me|test|check|evaluate|validate|simulate|apply|replay|watch)\b[\s\S]{0,40}\b(back\s?test(?:ing)?|strategy|trades?|on the charts?|how well|win\s?rate|profitability|play\s?out|live replay)\b/i.test(
-      message,
-    ) ||
-      /\b(back\s?test(?:ing)?|bar replay)\b/i.test(message) ||
-      /\bdoes (?:this|the) (?:strategy|trade idea|setup) work\b/i.test(lower));
-
-  let timeframe: Timeframe = fallbackTf;
-  if (/\b1\s*m(?:in)?\b/i.test(message) && !/\b1\s*mo(?:nth)?\b/i.test(message)) timeframe = '1m';
-  else if (/\b5\s*m(?:in)?\b/i.test(message)) timeframe = '5m';
-  else if (/\b15\s*m(?:in)?\b/i.test(message)) timeframe = '15m';
-  else if (/\b30\s*m(?:in)?\b/i.test(message)) timeframe = '30m';
-  else if (/\b4\s*h(?:our|r)?\b/i.test(message)) timeframe = '4h';
-  else if (/\b1\s*h(?:our|r)?\b/i.test(message)) timeframe = '1h';
-  else if (/\b(?:daily|1\s*d)\b/i.test(message)) timeframe = '1d';
-  else if (/\b(?:weekly|1\s*w)\b/i.test(message)) timeframe = '1w';
-  else if (/\b(?:monthly|1\s*M)\b/.test(message)) timeframe = '1M';
-
-  // Extract YYYY-MM-DD or "from YYYY"
-  const fullDates = message.match(/\b(199\d|20\d\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/g);
-  let startDate: string | undefined;
-  let endDate: string | undefined;
-  if (fullDates && fullDates.length >= 1) {
-    startDate = fullDates[0];
-    if (fullDates.length >= 2) endDate = fullDates[1];
-  } else {
-    const yearMatch = message.match(/\b(?:from|since|starting)\s+(199\d|20[0-2]\d)\b/i);
-    if (yearMatch) {
-      startDate = `${yearMatch[1]}-01-01`;
-    }
-  }
-
-  return { shouldRun, timeframe, startDate, endDate };
-}
-
 function detectChartControlAction(
   message: string,
   fallbackSymbol: string,
   fallbackTf: Timeframe,
 ): ChartControlAction {
   const action: ChartControlAction = {};
-  const upper = message.toUpperCase();
 
-  // Detect explicit chart switch requests to known symbols in catalog
+  // Detect explicit chart switch or backtest/analysis requests to known symbols (including EUR/USD, Gold, BTC/USD)
   const wantsSwitch =
-    /\b(switch|change|open|load|go to|show|move to|navigate|inspect|check|analyze|backtest|test)\b/i.test(
+    /\b(switch|change|open|load|go to|show|move to|navigate|inspect|check|analyze|back\s?test|test)\b/i.test(
       message,
     );
   if (wantsSwitch) {
-    for (const meta of TRADINGVIEW_SYMBOLS) {
-      const bare = meta.symbol.split(':')[1] || meta.symbol;
-      const re = new RegExp(`\\b${bare.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-      if (re.test(upper)) {
-        if (meta.symbol !== fallbackSymbol) {
-          action.symbol = meta.symbol;
-        }
-        break;
-      }
+    const matched = matchSymbolInNaturalLanguage(message, TRADINGVIEW_SYMBOLS);
+    if (matched && matched !== fallbackSymbol) {
+      action.symbol = matched;
     }
   }
 
-  // Detect timeframe shift
+  // Detect timeframe shift (avoid confusing "6 months" with "6m")
   let detectedTf: Timeframe | undefined;
-  if (/\b1\s*m(?:in)?\b/i.test(message) && !/\b1\s*mo(?:nth)?\b/i.test(message)) detectedTf = '1m';
-  else if (/\b5\s*m(?:in)?\b/i.test(message)) detectedTf = '5m';
-  else if (/\b15\s*m(?:in)?\b/i.test(message)) detectedTf = '15m';
-  else if (/\b30\s*m(?:in)?\b/i.test(message)) detectedTf = '30m';
-  else if (/\b4\s*h(?:our|r)?\b/i.test(message)) detectedTf = '4h';
-  else if (/\b1\s*h(?:our|r)?\b/i.test(message)) detectedTf = '1h';
-  else if (/\b(?:daily|1\s*d)\b/i.test(message)) detectedTf = '1d';
-  else if (/\b(?:weekly|1\s*w)\b/i.test(message)) detectedTf = '1w';
-  else if (/\b(?:monthly|1\s*M)\b/.test(message)) detectedTf = '1M';
+  if (/\b1\s*m(?:in(?:ute)?s?)?\b/i.test(message) && !/\b1\s*mo/i.test(message)) detectedTf = '1m';
+  else if (/\b5\s*m(?:in(?:ute)?s?)?\b/i.test(message) && !/\b5\s*mo/i.test(message)) detectedTf = '5m';
+  else if (/\b15\s*m(?:in(?:ute)?s?)?\b/i.test(message)) detectedTf = '15m';
+  else if (/\b30\s*m(?:in(?:ute)?s?)?\b/i.test(message)) detectedTf = '30m';
+  else if (/\b4\s*h(?:our|r)?s?\b/i.test(message) || /\bh4\b/i.test(message)) detectedTf = '4h';
+  else if (/\b1\s*h(?:our|r)?s?\b/i.test(message) || /\bh1\b/i.test(message)) detectedTf = '1h';
+  else if (/\b(?:daily|1\s*d(?:ay)?|d1)\b/i.test(message)) detectedTf = '1d';
+  else if (/\b(?:weekly|1\s*w(?:eek)?|w1)\b/i.test(message)) detectedTf = '1w';
+  else if (/\b1\s*M\b/.test(message) || /\bmonthly\s+(?:timeframe|chart|tf)\b/i.test(message)) detectedTf = '1M';
 
   if (detectedTf && detectedTf !== fallbackTf && wantsSwitch) {
     action.timeframe = detectedTf;
@@ -800,14 +1173,23 @@ function buildBaselinePriceActionStrategy(tf: Timeframe): TradingStrategy {
   };
 }
 
-// 4b. Streaming Knowledge Extraction (emits real NDJSON progress steps for YouTube/PDF/Docs)
+// 4b. Streaming Knowledge Extraction (emits progress + durable cloud checkpoints for YouTube/PDF/Docs)
 app.post('/api/knowledge/analyze/stream', async (req, res) => {
+  const authResult = await verifyOptionalAnalyzeRequestAuth(req);
+  if (!authResult.ok) {
+    res.status(authResult.status).json({ error: authResult.error });
+    return;
+  }
+  const verifiedOwnerId = authResult.ownerId;
+
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
 
   const sendEvent = (payload: Record<string, unknown>) => {
-    res.write(`${JSON.stringify(payload)}\n`);
+    if (!res.writableEnded) {
+      res.write(`${JSON.stringify(payload)}\n`);
+    }
   };
 
   let uploadIdToClean: string | null = null;
@@ -823,6 +1205,12 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       fileName,
       uploadId,
       fileSizeBytes,
+      symbol: reqSymbol,
+      traders: reqTraders,
+      settings: reqSettings,
+      idempotencyKey,
+      jobId: reqJobId,
+      cloudCheckpoints,
     } = req.body as {
       sourceType: 'pdf' | 'book' | 'youtube' | 'notes';
       title?: string;
@@ -834,6 +1222,13 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       fileName?: string;
       uploadId?: string;
       fileSizeBytes?: number;
+      ownerId?: string;
+      symbol?: string;
+      traders?: TraderMethodologyProfile[];
+      settings?: TradingSettings;
+      idempotencyKey?: string;
+      jobId?: string;
+      cloudCheckpoints?: CloudCheckpointsHydrationInput;
     };
 
     if (!sourceType || !sourceRef) {
@@ -859,6 +1254,22 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       resolvedSize = entry.receivedBytes;
       resolvedMime = resolvedMime || entry.mimeType;
       resolvedName = resolvedName || entry.fileName;
+    }
+
+    const activeJob =
+      verifiedOwnerId !== 'guest'
+        ? findOrCreateIdempotentJob<ExtractedKnowledgeOutput>({
+            id: reqJobId,
+            ownerId: verifiedOwnerId,
+            idempotencyKey,
+            sourceType,
+            sourceRef,
+            title,
+            textContent,
+          }).job
+        : undefined;
+    if (activeJob && cloudCheckpoints) {
+      hydrateJobFromCloudCheckpoints(activeJob, cloudCheckpoints);
     }
 
     if (sourceType === 'youtube') {
@@ -888,31 +1299,99 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
       fileName: resolvedName,
       filePath: resolvedFilePath,
       fileSizeBytes: resolvedSize,
+      ownerId: verifiedOwnerId,
+      jobRecord: activeJob,
       onProgress: (step) => sendEvent({ type: 'progress', step }),
+      onJobCheckpoint: (j, seg) => {
+        if (verifiedOwnerId !== 'guest') {
+          sendEvent({ type: 'job_checkpoint', job: serializeCloudJobCheckpoint(j) });
+          if (seg) {
+            sendEvent({ type: 'segment_checkpoint', jobId: j.id, segment: seg });
+          }
+        }
+      },
     });
 
     sendEvent({ type: 'progress', step: 'Compiling Pine Script v6 indicator & chart overlays…' });
 
-    const pineScript = generatePineScriptFromStrategy({
+    const previewStrat: TradingStrategy = {
       id: 'preview',
+      ownerId: verifiedOwnerId,
       docId: '',
       sourceLabel: extracted.document.title,
       isActive: true,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       ...extracted.strategy,
-    });
+    };
+    const pineScript = generatePineScriptFromStrategy(previewStrat);
+
+    const wfSymbol = reqSymbol || extracted.strategy.preferredSymbols?.[0] || 'FX_IDC:EURUSD';
+    const wfTf = extracted.strategy.timeframe || '1h';
+    let workflowRun: WorkflowRun | undefined;
+    try {
+      const { bars } = await getTwoMonthBars(wfSymbol, wfTf);
+      const wfRes = await executeSequentialWorkflowPipeline({
+        ownerId: verifiedOwnerId,
+        idempotencyKey,
+        message: `Verify & compile ${extracted.document.title}`,
+        symbol: wfSymbol,
+        timeframe: wfTf,
+        strategy: { ...previewStrat, pineScript },
+        traders: Array.isArray(reqTraders) ? reqTraders : undefined,
+        bars,
+        settings: reqSettings || {
+          maxTradesPerDay: 3,
+          tradingFrequency: 'intraday',
+          allowedMarkets: ['stocks', 'crypto', 'forex', 'futures'],
+          allowedSymbols: [],
+          region: 'America/New_York',
+          timezone: 'America/New_York',
+          activeSessions: ['london', 'new_york'],
+          enforceSessionSchedule: true,
+          riskPerTradePct: 1,
+        },
+        sourceType,
+        sourceLabel: extracted.document.title,
+        rawNotes: textContent,
+        forceFullPipeline: true,
+        onProgress: (step) => sendEvent({ type: 'progress', step }),
+      });
+      workflowRun = wfRes.workflowRun;
+    } catch {
+      // Keep extracted result available even if downstream workflow step encounters transient data error
+    }
+
+    const finalPayload = {
+      ...extracted,
+      strategy: {
+        ...extracted.strategy,
+        pineScript,
+      },
+      workflowRun,
+    };
+
+    if (verifiedOwnerId !== 'guest') {
+      const ep = extracted.strategy.compilerSpec?.evidence_profile;
+      const isEvidenceComplete = ep ? Boolean(ep.is_complete) : true;
+      if (isEvidenceComplete) {
+        sendEvent({
+          type: 'evidence_cache',
+          cache: {
+            sourceType,
+            sourceRef,
+            durationSeconds: ep?.duration_seconds ?? 0,
+            segmentCount: ep?.segment_count ?? 0,
+            payload: finalPayload,
+          },
+        });
+      }
+    }
 
     sendEvent({ type: 'progress', step: 'Applying strategy directly onto chart…' });
     sendEvent({
       type: 'result',
-      data: {
-        ...extracted,
-        strategy: {
-          ...extracted.strategy,
-          pineScript,
-        },
-      },
+      data: finalPayload,
     });
   } catch (error) {
     sendEvent({
@@ -930,50 +1409,130 @@ app.post('/api/knowledge/analyze/stream', async (req, res) => {
 // 6. Multi-Agent AI Copilot Chat & Direct Backtest / Trade Execution
 async function processChatRequest(
   body: {
+    ownerId?: string;
+    idempotencyKey?: string;
     message: string;
     history: Array<{ role: 'user' | 'assistant'; content: string }>;
     symbol: string;
     timeframe: Timeframe;
     activeStrategy: TradingStrategy | null;
+    strategies?: TradingStrategy[];
+    traders?: TraderMethodologyProfile[];
     settings: TradingSettings;
     tradesTodayCount: number;
     openTradesCount: number;
     behaviorReport?: TraderBehaviorReport;
     latestBacktest?: BacktestResult | null;
     traderProfile?: Partial<TraderProfile> | null;
+    revisionFromStage?: AgentStageNumber;
+    previousWorkflowRun?: WorkflowRun;
+    forceFullPipeline?: boolean;
   },
   onProgress?: (step: string) => void,
 ) {
   const {
+    ownerId,
+    idempotencyKey,
     message,
     history,
     symbol,
     timeframe,
     activeStrategy,
+    strategies,
+    traders,
     settings,
     tradesTodayCount,
     openTradesCount,
     behaviorReport,
     latestBacktest,
     traderProfile,
+    revisionFromStage,
+    previousWorkflowRun,
+    forceFullPipeline,
   } = body;
 
-  const requestedAction = detectChartControlAction(message, symbol || 'FX_IDC:EURUSD', timeframe || '1h');
-  const tf = requestedAction.timeframe || timeframe || '1h';
-  const targetSymbol = requestedAction.symbol || symbol || 'FX_IDC:EURUSD';
+  const resolvedSettings: TradingSettings = {
+    ...DEFAULT_TRADING_SETTINGS,
+    ...(settings || {}),
+  };
 
-  onProgress?.(`Analyzing ${targetSymbol} (${tf.toUpperCase()}) market structure and session status...`);
-  const marketAnalysis = await analyzeTwoMonthMarket(targetSymbol, tf);
+  const requestedAction = detectChartControlAction(message, symbol || 'FX_IDC:EURUSD', timeframe || '1h');
+  const btPlan = interpretNaturalLanguageBacktestRequest(message, {
+    activeStrategy: activeStrategy || null,
+    strategies: Array.isArray(strategies) ? strategies : undefined,
+    fallbackSymbol: requestedAction.symbol || symbol || 'FX_IDC:EURUSD',
+    fallbackTimeframe: requestedAction.timeframe || timeframe || '1h',
+    catalogSymbols: TRADINGVIEW_SYMBOLS,
+  });
+
+  if (btPlan.symbolExplicit && btPlan.symbol !== symbol) {
+    requestedAction.symbol = btPlan.symbol;
+  }
+  if (btPlan.timeframeExplicit && btPlan.timeframe !== timeframe) {
+    requestedAction.timeframe = btPlan.timeframe;
+  }
+  if (btPlan.startDate && !requestedAction.startDate) {
+    requestedAction.startDate = btPlan.startDate;
+  }
+  if (btPlan.endDate && !requestedAction.endDate) {
+    requestedAction.endDate = btPlan.endDate;
+  }
+
+  const tf = (btPlan.shouldRun ? btPlan.timeframe : requestedAction.timeframe) || timeframe || '1h';
+  const targetSymbol = (btPlan.shouldRun ? btPlan.symbol : requestedAction.symbol) || symbol || 'FX_IDC:EURUSD';
+
   const sessionStatus = getSessionStatusSnapshot(
-    settings.timezone,
-    settings.region,
-    settings.activeSessions,
+    resolvedSettings.timezone,
+    resolvedSettings.region,
+    resolvedSettings.activeSessions,
   );
 
-  // Detect & execute real backtest directly when requested!
-  const btReq = detectChatBacktestRequest(message, tf);
+  // When a user requests an autonomous backtest without an active/unambiguous strategy,
+  // ask for clarification cleanly instead of silently swapping in a synthetic baseline.
+  if (btPlan.shouldRun && btPlan.needsClarification) {
+    const clarificationText = sanitizeAiPlainText(
+      btPlan.clarificationPrompt ||
+        `No active strategy is selected to backtest on ${targetSymbol}. Please activate a strategy from your Knowledge Library or specify which saved strategy you want me to test.`,
+    );
+    return {
+      reply: clarificationText,
+      intentTier: 'SIMPLE_CONVERSATIONAL' as const,
+      agentTrace: [
+        {
+          agent: 'orchestrator' as const,
+          agentLabel: 'Autonomous Backtest Orchestrator',
+          status: 'blocked' as const,
+          finding: clarificationText,
+        },
+      ],
+      chartAction: requestedAction.symbol || requestedAction.timeframe ? requestedAction : undefined,
+      marketAnalysis: undefined,
+      sessionStatus,
+      backtestResult: null,
+      needsClarification: true,
+    };
+  }
+
+  const resolvedStrategyForTurn = btPlan.targetStrategy || activeStrategy || null;
+
+  const intent = classifyRequestIntent({
+    message,
+    hasActiveStrategy: Boolean(resolvedStrategyForTurn),
+    revisionFromStage,
+    forceFullPipeline,
+  });
+
   const autoTradeReq = detectAutonomousTradeRequest(message);
+
+  onProgress?.(
+    intent.tier === 'SIMPLE_CONVERSATIONAL' && !btPlan.shouldRun && !autoTradeReq
+      ? `Checking ${targetSymbol} context...`
+      : `Analyzing ${targetSymbol} (${tf.toUpperCase()}) market structure and session status...`,
+  );
+  const marketAnalysis = await analyzeTwoMonthMarket(targetSymbol, tf);
+
   let executedBacktest: BacktestResult | null = null;
+  let pipelineBars: OHLCVBar[] = [];
   let autonomousSignal:
     | {
         side: 'LONG' | 'SHORT';
@@ -985,43 +1544,91 @@ async function processChatRequest(
       }
     | null = null;
 
-  if (btReq.shouldRun) {
-    const stratToRun = activeStrategy || buildBaselinePriceActionStrategy(btReq.timeframe);
-    const btStart = btReq.startDate || requestedAction.startDate;
-    const btEnd = btReq.endDate || requestedAction.endDate;
+  if (btPlan.shouldRun && btPlan.targetStrategy) {
+    const stratToRun = btPlan.targetStrategy;
+    const btStart = btPlan.startDate || requestedAction.startDate;
+    const btEnd = btPlan.endDate || requestedAction.endDate;
+    const unifiedCfg = resolveUnifiedBacktestConfig({
+      strategy: stratToRun,
+      traderProfile: traderProfile ?? null,
+      settings: resolvedSettings,
+      overrides: {
+        initialCapital: btPlan.capitalOverride,
+        riskPerTradePct: btPlan.riskOverridePct,
+        enforceSessionSchedule: btPlan.enforceSessionOverride,
+        startDate: btStart,
+        endDate: btEnd,
+        sourceKind: btPlan.capitalOverride
+          ? 'manual_override'
+          : traderProfile?.fictionalCapital
+            ? 'user_profile'
+            : 'default',
+      },
+    });
     onProgress?.(
-      `Running backtest for ${stratToRun.name} on ${targetSymbol} (${btReq.timeframe.toUpperCase()}${btStart ? ` from ${btStart}` : ''})...`,
+      `Validating ${stratToRun.name} and loading ${targetSymbol} (${btPlan.timeframe.toUpperCase()}${unifiedCfg.startDate ? ` from ${unifiedCfg.startDate}` : ''}) history...`,
     );
-    executedBacktest = await runStrategyBacktest({
+    const fetchedBars = await getTwoMonthBars(targetSymbol, btPlan.timeframe, {
+      startDate: unifiedCfg.startDate,
+      endDate: unifiedCfg.endDate,
+    });
+    const btResult = await runStrategyBacktest({
       strategy: stratToRun,
       symbol: targetSymbol,
-      timeframe: btReq.timeframe,
-      initialCapital: Math.max(100, Number(traderProfile?.fictionalCapital || 10000)),
-      timezone: settings.timezone || 'America/New_York',
-      activeSessions: settings.activeSessions?.length
-        ? settings.activeSessions
-        : ['asian', 'london', 'new_york'],
-      enforceSessionSchedule: false,
-      maxTradesPerDay: Math.max(1, Number(settings.maxTradesPerDay || 5)),
-      startDate: btStart,
-      endDate: btEnd,
+      timeframe: btPlan.timeframe,
+      initialCapital: unifiedCfg.initialCapital,
+      riskPerTradePct: unifiedCfg.riskPerTradePct,
+      timezone: unifiedCfg.timezone,
+      activeSessions: unifiedCfg.activeSessions,
+      enforceSessionSchedule: unifiedCfg.enforceSessionSchedule,
+      maxTradesPerDay: unifiedCfg.maxTradesPerDay,
+      startDate: unifiedCfg.startDate,
+      endDate: unifiedCfg.endDate,
+      executionAssumptions: unifiedCfg.assumptions,
+      configSourceOfTruth: unifiedCfg.snapshot.sourceOfTruth,
+      barsOverride: fetchedBars.bars,
     });
-    requestedAction.highlightMode = 'backtest';
-    requestedAction.startLiveReplay = true;
+    pipelineBars = fetchedBars.bars;
+    executedBacktest = btResult;
+    if (btResult.status === 'COMPLETED') {
+      requestedAction.symbol = targetSymbol;
+      if (btPlan.timeframe !== timeframe) {
+        requestedAction.timeframe = btPlan.timeframe;
+      }
+      requestedAction.highlightMode = 'backtest';
+      requestedAction.startLiveReplay = btPlan.wantsReplay;
+      if (btResult.trades.length > 0 && !requestedAction.focusTimestamp) {
+        requestedAction.focusTimestamp = btResult.trades[btResult.trades.length - 1].entryTime;
+      }
+    } else {
+      requestedAction.startLiveReplay = false;
+    }
     onProgress?.(
-      executedBacktest.trades.length > 0
-        ? `Backtest complete (${executedBacktest.totalTrades} trades, ${executedBacktest.winRate}% win rate). Starting live replay...`
-        : `Backtest evaluated ${executedBacktest.barsEvaluated} bars (0 setups triggered). Starting live chart replay...`,
+      btResult.status === 'BLOCKED'
+        ? `Backtest blocked: ${btResult.verdictReason}`
+        : btResult.status === 'INSUFFICIENT_DATA'
+          ? `Insufficient historical bars on ${targetSymbol} (${btPlan.timeframe.toUpperCase()}) for this backtest window.`
+          : executedBacktest.trades.length > 0
+            ? `Backtest complete (${executedBacktest.totalTrades} trades, ${executedBacktest.winRate}% win rate, $${unifiedCfg.initialCapital.toLocaleString()} capital). Preparing analysis...`
+            : `Backtest evaluated ${executedBacktest.barsEvaluated} bars (0 setups triggered). Generating diagnostic summary...`,
     );
-  } else {
-    if (autoTradeReq) {
-      onProgress?.(`Evaluating live ${activeStrategy?.name || 'Price Action'} setup on ${targetSymbol}...`);
-      try {
-        const { bars } = await getTwoMonthBars(targetSymbol, tf);
+  } else if (
+    autoTradeReq ||
+    intent.tier === 'FULL_STRATEGY_PIPELINE' ||
+    intent.tier === 'TARGETED_REVISION'
+  ) {
+    try {
+      const { bars } = await getTwoMonthBars(targetSymbol, tf);
+      pipelineBars = bars;
+      if (autoTradeReq) {
+        onProgress?.(`Evaluating live ${activeStrategy?.name || 'Price Action'} setup on ${targetSymbol}...`);
         const evalStrat = activeStrategy || buildBaselinePriceActionStrategy(tf);
         for (let offset = 0; offset < 3 && bars.length - offset >= 35; offset++) {
           const sliceEnd = bars.length - offset;
-          const res = evaluateStrategyOnVisibleBars(bars.slice(Math.max(0, sliceEnd - 260), sliceEnd), evalStrat);
+          const res = evaluateStrategyOnVisibleBars(
+            bars.slice(Math.max(0, sliceEnd - 260), sliceEnd),
+            evalStrat,
+          );
           if (res.signal) {
             autonomousSignal = {
               side: res.signal.side,
@@ -1034,17 +1641,16 @@ async function processChatRequest(
             break;
           }
         }
-      } catch {
-        // fallback cleanly to orchestrator evaluation
       }
+    } catch {
+      // fallback cleanly to orchestrator evaluation
     }
-    onProgress?.('Coordinating strategy and risk specialists...');
   }
 
   const safeBehaviorReport: TraderBehaviorReport = behaviorReport || {
     retentionEnabled: true,
     totalAnalyzedTrades: 0,
-    detectedStyle: `${traderProfile?.traderType || settings.tradingFrequency} Trader`,
+    detectedStyle: `${traderProfile?.traderType || resolvedSettings.tradingFrequency} Trader`,
     trendAlignmentRatePct: 100,
     avgPlannedRr: traderProfile?.targetRr || 2.0,
     prematureExitRatePct: 0,
@@ -1060,13 +1666,17 @@ async function processChatRequest(
   };
 
   const result = await runOrchestratedChatTurn({
+    ownerId,
+    idempotencyKey,
     message: message.trim(),
     history: history || [],
     symbol: targetSymbol,
     timeframe: tf,
     marketAnalysis,
-    activeStrategy: activeStrategy || null,
-    settings,
+    bars: pipelineBars,
+    activeStrategy: resolvedStrategyForTurn,
+    traders: Array.isArray(traders) ? traders : undefined,
+    settings: resolvedSettings,
     sessionStatus,
     tradesTodayCount: Number(tradesTodayCount || 0),
     openTradesCount: Number(openTradesCount || 0),
@@ -1074,8 +1684,12 @@ async function processChatRequest(
     latestBacktest: latestBacktest ?? null,
     executedBacktest,
     traderProfile: traderProfile ?? null,
-    autonomousRequested: autoTradeReq && !btReq.shouldRun,
+    autonomousRequested: autoTradeReq && !btPlan.shouldRun,
     autonomousSignal,
+    revisionFromStage,
+    previousWorkflowRun,
+    forceFullPipeline,
+    onProgress: (step) => onProgress?.(step),
   });
 
   const mergedChartAction: ChartControlAction | undefined = (() => {
@@ -1097,7 +1711,7 @@ async function processChatRequest(
     chartAction: mergedChartAction,
     marketAnalysis,
     sessionStatus,
-    backtestResult: executedBacktest,
+    backtestResult: executedBacktest || result.backtestResult || null,
   };
 }
 
@@ -1189,6 +1803,166 @@ app.post('/api/ai/tts', async (req, res) => {
   }
 });
 
+// 6b. Phase 2C Sequential Multi-Agent Workflow Control Endpoints
+app.post('/api/workflows/run', async (req, res) => {
+  try {
+    const {
+      ownerId,
+      idempotencyKey,
+      message,
+      symbol,
+      timeframe,
+      strategy,
+      traders,
+      settings,
+      traderProfile,
+      behaviorReport,
+      executionAssumptions,
+      revisionFromStage,
+      previousWorkflowRun,
+      revisionNote,
+      forceFullPipeline,
+    } = req.body as {
+      ownerId?: string;
+      idempotencyKey?: string;
+      message?: string;
+      symbol?: string;
+      timeframe?: Timeframe;
+      strategy?: TradingStrategy;
+      traders?: TraderMethodologyProfile[];
+      settings?: TradingSettings;
+      traderProfile?: Partial<TraderProfile> | null;
+      behaviorReport?: TraderBehaviorReport | null;
+      executionAssumptions?: Partial<ExecutionAssumptions>;
+      revisionFromStage?: AgentStageNumber;
+      previousWorkflowRun?: WorkflowRun;
+      revisionNote?: string;
+      forceFullPipeline?: boolean;
+    };
+
+    if (!strategy || typeof strategy !== 'object' || !symbol || typeof symbol !== 'string') {
+      res.status(400).json({ error: 'strategy and symbol are required.' });
+      return;
+    }
+    if (revisionFromStage && !['01', '02', '03', '04', '05', '06', '07', '08'].includes(revisionFromStage)) {
+      res.status(400).json({ error: 'Invalid revisionFromStage.' });
+      return;
+    }
+
+    const targetTf: Timeframe = timeframe || strategy.timeframe || '1h';
+    const { meta, bars } = await getTwoMonthBars(symbol, targetTf);
+    const pricescale = meta.pricescale || 100000;
+    const mergedAssumptions: Partial<ExecutionAssumptions> = {
+      pricescale,
+      mintick: normalizeMintick(pricescale),
+      ...(executionAssumptions && typeof executionAssumptions === 'object' ? executionAssumptions : {}),
+    };
+
+    const wfRes = await executeSequentialWorkflowPipeline({
+      ownerId: typeof ownerId === 'string' && ownerId.trim() ? ownerId.trim() : 'guest',
+      idempotencyKey: typeof idempotencyKey === 'string' ? idempotencyKey : undefined,
+      message: typeof message === 'string' && message.trim() ? message.trim() : `Run verification workflow for ${strategy.name}`,
+      symbol: meta.symbol,
+      timeframe: targetTf,
+      strategy: { ...strategy, timeframe: targetTf },
+      traders: Array.isArray(traders) ? traders : undefined,
+      bars,
+      settings: settings || {
+        maxTradesPerDay: 3,
+        tradingFrequency: 'intraday',
+        allowedMarkets: ['stocks', 'crypto', 'forex', 'futures'],
+        allowedSymbols: [],
+        region: 'America/New_York',
+        timezone: 'America/New_York',
+        activeSessions: ['london', 'new_york'],
+        enforceSessionSchedule: true,
+        riskPerTradePct: 1,
+      },
+      traderProfile,
+      behaviorReport,
+      assumptions: mergedAssumptions,
+      revisionFromStage,
+      previousWorkflowRun,
+      revisionNote: typeof revisionNote === 'string' ? revisionNote.slice(0, 1000) : undefined,
+      forceFullPipeline: forceFullPipeline ?? true,
+    });
+
+    res.json(wfRes);
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Workflow execution failed.',
+    });
+  }
+});
+
+app.post('/api/workflows/resume', async (req, res) => {
+  try {
+    const { runId, fromStage, updatedStrategy, revisionNote } = req.body as {
+      runId?: string;
+      fromStage?: AgentStageNumber;
+      updatedStrategy?: TradingStrategy;
+      revisionNote?: string;
+    };
+    if (!runId || typeof runId !== 'string' || runId.length > 128) {
+      res.status(400).json({ error: 'Valid runId is required.' });
+      return;
+    }
+    if (fromStage && !['01', '02', '03', '04', '05', '06', '07', '08'].includes(fromStage)) {
+      res.status(400).json({ error: 'Invalid fromStage.' });
+      return;
+    }
+    if (!getWorkflowRunById(runId)) {
+      res.status(404).json({ error: `Workflow run "${runId}" not found.` });
+      return;
+    }
+    const result = await resumeWorkflowRun(runId, {
+      fromStage,
+      updatedStrategy,
+      revisionNote: typeof revisionNote === 'string' ? revisionNote.slice(0, 1000) : undefined,
+    });
+    res.json(result);
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Failed to resume workflow.',
+    });
+  }
+});
+
+app.post('/api/workflows/cancel', (req, res) => {
+  const { runId } = req.body as { runId?: string };
+  if (!runId || typeof runId !== 'string' || runId.length > 128) {
+    res.status(400).json({ error: 'Valid runId is required.' });
+    return;
+  }
+  const result = cancelWorkflowRun(runId);
+  if (!result.cancelled) {
+    res.status(404).json({ error: `Workflow run "${runId}" not found.` });
+    return;
+  }
+  res.json(result);
+});
+
+app.get('/api/workflows', (req, res) => {
+  const ownerId = typeof req.query.ownerId === 'string' ? req.query.ownerId : '';
+  const limitRaw = Number(req.query.limit || 25);
+  const safeLimit = Number.isFinite(limitRaw) ? Math.min(50, Math.max(1, Math.round(limitRaw))) : 25;
+  res.json({ runs: listWorkflowRunsForOwner(ownerId, safeLimit) });
+});
+
+app.get('/api/workflows/:runId', (req, res) => {
+  const runId = String(req.params.runId || '');
+  if (!runId || runId.length > 128) {
+    res.status(400).json({ error: 'Invalid runId.' });
+    return;
+  }
+  const run = getWorkflowRunById(runId);
+  if (!run) {
+    res.status(404).json({ error: `Workflow run "${runId}" not found.` });
+    return;
+  }
+  res.json({ run });
+});
+
 // 7. Historical Strategy Backtesting
 app.post('/api/backtest/run', async (req, res) => {
   try {
@@ -1197,23 +1971,33 @@ app.post('/api/backtest/run', async (req, res) => {
       symbol,
       timeframe,
       initialCapital,
+      riskPerTradePct,
       timezone,
       activeSessions,
       enforceSessionSchedule,
       maxTradesPerDay,
       startDate,
       endDate,
+      executionAssumptions,
+      traderProfile,
+      settings,
+      configSourceOfTruth,
     } = req.body as {
       strategy: TradingStrategy;
       symbol: string;
       timeframe: Timeframe;
-      initialCapital: number;
-      timezone: string;
-      activeSessions: ('asian' | 'london' | 'new_york')[];
-      enforceSessionSchedule: boolean;
-      maxTradesPerDay: number;
+      initialCapital?: number;
+      riskPerTradePct?: number;
+      timezone?: string;
+      activeSessions?: ('asian' | 'london' | 'new_york')[];
+      enforceSessionSchedule?: boolean;
+      maxTradesPerDay?: number;
       startDate?: string;
       endDate?: string;
+      executionAssumptions?: Partial<ExecutionAssumptions>;
+      traderProfile?: Partial<TraderProfile> | null;
+      settings?: Partial<TradingSettings> | null;
+      configSourceOfTruth?: 'user_profile' | 'manual_override' | 'chat_override' | 'default';
     };
 
     if (!strategy || !symbol) {
@@ -1221,17 +2005,45 @@ app.post('/api/backtest/run', async (req, res) => {
       return;
     }
 
+    const unified = resolveUnifiedBacktestConfig({
+      strategy,
+      traderProfile: traderProfile ?? null,
+      settings: settings ?? null,
+      overrides: {
+        initialCapital:
+          typeof initialCapital === 'number' && Number.isFinite(initialCapital)
+            ? initialCapital
+            : undefined,
+        riskPerTradePct:
+          typeof riskPerTradePct === 'number' && Number.isFinite(riskPerTradePct)
+            ? riskPerTradePct
+            : undefined,
+        enforceSessionSchedule:
+          typeof enforceSessionSchedule === 'boolean' ? enforceSessionSchedule : undefined,
+        timezone,
+        activeSessions,
+        maxTradesPerDay,
+        startDate,
+        endDate,
+        assumptions: executionAssumptions,
+        sourceKind: configSourceOfTruth,
+      },
+    });
+
     const result = await runStrategyBacktest({
       strategy,
       symbol,
       timeframe: timeframe || strategy.timeframe || '1h',
-      initialCapital: Math.max(100, Number(initialCapital || 100000)),
-      timezone: timezone || 'America/New_York',
-      activeSessions: activeSessions?.length ? activeSessions : ['asian', 'london', 'new_york'],
-      enforceSessionSchedule: Boolean(enforceSessionSchedule),
-      maxTradesPerDay: Math.max(1, Number(maxTradesPerDay || 5)),
-      startDate,
-      endDate,
+      initialCapital: unified.initialCapital,
+      riskPerTradePct: unified.riskPerTradePct,
+      timezone: unified.timezone,
+      activeSessions: unified.activeSessions,
+      enforceSessionSchedule: unified.enforceSessionSchedule,
+      maxTradesPerDay: unified.maxTradesPerDay,
+      startDate: unified.startDate,
+      endDate: unified.endDate,
+      executionAssumptions: unified.assumptions,
+      configSourceOfTruth: unified.snapshot.sourceOfTruth,
     });
 
     res.json(result);
@@ -1267,6 +2079,152 @@ app.post('/api/strategies/validate', async (req, res) => {
   }
 });
 
+// 7c. Independent Pine Script v6 Code-to-Spec Audit
+app.post('/api/strategies/audit', (req, res) => {
+  try {
+    const { strategy, pineCode, executionAssumptions } = req.body as {
+      strategy?: TradingStrategy;
+      pineCode?: string;
+      executionAssumptions?: Partial<ExecutionAssumptions>;
+    };
+    if (!strategy) {
+      res.status(400).json({ error: 'strategy is required.' });
+      return;
+    }
+    const generated = generateCanonicalPineV6(strategy, executionAssumptions);
+    const codeToAudit = typeof pineCode === 'string' && pineCode.trim().length > 0
+      ? pineCode
+      : generated.pineCode;
+    const ir = buildCanonicalStrategyIR(strategy, { assumptions: executionAssumptions });
+    const audit = auditPineScriptAgainstIR(codeToAudit, ir);
+    res.json({
+      ir,
+      audit,
+      pineCode: codeToAudit,
+      blocked: ir.blocked,
+      blockedReasons: ir.blockedReasons,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Strategy audit failed.' });
+  }
+});
+
+// 7d. 3-Way Deterministic Execution Parity Test (Canonical IR vs Parsed Pine v6 vs Live Replay)
+app.post('/api/strategies/parity', async (req, res) => {
+  try {
+    const { strategy, pineCode, symbol, timeframe, executionAssumptions } = req.body as {
+      strategy?: TradingStrategy;
+      pineCode?: string;
+      symbol?: string;
+      timeframe?: Timeframe;
+      executionAssumptions?: Partial<ExecutionAssumptions>;
+    };
+    if (!strategy || !symbol) {
+      res.status(400).json({ error: 'strategy and symbol are required.' });
+      return;
+    }
+    const targetTf = timeframe || strategy.timeframe || '1h';
+    const { meta, bars } = await getTwoMonthBars(symbol, targetTf);
+    if (bars.length < 35) {
+      res.status(400).json({ error: 'At least 35 historical bars are required for parity verification.' });
+      return;
+    }
+    const pricescale = meta.pricescale || 100000;
+    const mergedAssumptions: Partial<ExecutionAssumptions> = {
+      pricescale,
+      mintick: normalizeMintick(pricescale),
+      ...executionAssumptions,
+    };
+    const scopedStrategy: TradingStrategy = { ...strategy, timeframe: targetTf };
+    const generated = generateCanonicalPineV6(scopedStrategy, mergedAssumptions);
+    const codeToVerify =
+      typeof pineCode === 'string' && pineCode.trim().length > 0
+        ? pineCode
+        : generated.pineCode;
+    const ir = buildCanonicalStrategyIR(scopedStrategy, { assumptions: mergedAssumptions });
+    const audit = auditPineScriptAgainstIR(codeToVerify, ir);
+    const parity = runDeterministicParityTest(
+      scopedStrategy,
+      codeToVerify,
+      bars,
+      meta.symbol,
+      targetTf,
+      { assumptions: mergedAssumptions },
+    );
+    res.json({
+      ir,
+      audit,
+      parity,
+      pineCode: codeToVerify,
+      blocked: ir.blocked,
+      blockedReasons: ir.blockedReasons,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error instanceof Error ? error.message : 'Parity test failed.' });
+  }
+});
+
+// 7e. External TradingView Strategy Tester CSV Verification
+app.post('/api/strategies/verify-tradingview', async (req, res) => {
+  try {
+    const { strategy, pineCode, symbol, timeframe, csvText, executionAssumptions } = req.body as {
+      strategy?: TradingStrategy;
+      pineCode?: string;
+      symbol?: string;
+      timeframe?: Timeframe;
+      csvText?: unknown;
+      executionAssumptions?: Partial<ExecutionAssumptions>;
+    };
+    if (!strategy || typeof strategy !== 'object' || !symbol || typeof symbol !== 'string') {
+      res.status(400).json({ error: 'strategy and symbol are required.' });
+      return;
+    }
+    if (csvText !== undefined && typeof csvText !== 'string') {
+      res.status(400).json({ error: 'csvText must be a string.' });
+      return;
+    }
+    const safeCsvText = typeof csvText === 'string' ? csvText : '';
+    if (safeCsvText.length > MAX_TV_CSV_CHARS) {
+      res.status(413).json({
+        error: `TradingView CSV exceeds maximum allowed size (${MAX_TV_CSV_CHARS} characters).`,
+      });
+      return;
+    }
+    const targetTf = timeframe || strategy.timeframe || '1h';
+    const { meta, bars } = await getTwoMonthBars(symbol, targetTf);
+    if (bars.length < 35) {
+      res.status(400).json({ error: 'At least 35 historical bars are required for TradingView CSV verification.' });
+      return;
+    }
+    const pricescale = meta.pricescale || 100000;
+    const mergedAssumptions: Partial<ExecutionAssumptions> = {
+      pricescale,
+      mintick: normalizeMintick(pricescale),
+      ...(executionAssumptions && typeof executionAssumptions === 'object' ? executionAssumptions : {}),
+    };
+    const scopedStrategy: TradingStrategy = { ...strategy, timeframe: targetTf };
+    const generated = generateCanonicalPineV6(scopedStrategy, mergedAssumptions);
+    const codeToVerify =
+      typeof pineCode === 'string' && pineCode.trim().length > 0
+        ? pineCode
+        : generated.pineCode;
+    const report = verifyAgainstTradingViewCsv(
+      scopedStrategy,
+      codeToVerify,
+      bars,
+      meta.symbol,
+      targetTf,
+      safeCsvText,
+      { assumptions: mergedAssumptions },
+    );
+    res.json({ report });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'TradingView CSV verification failed.',
+    });
+  }
+});
+
 // 8. Adaptive Trader Behavior & Performance Analysis
 app.post('/api/behavior/analyze', (req, res) => {
   try {
@@ -1290,57 +2248,102 @@ app.post('/api/behavior/analyze', (req, res) => {
   }
 });
 
-// 9. AI-Comprehended Pine Script v6 <-> Custom Study Translator
+// 9. Canonical IR-Driven Pine Script v6 Generator & Independent Auditor
 app.post('/api/pine/generate', async (req, res) => {
   try {
-    const { strategy, rectificationNotes, symbol, timeframe, useAi } = req.body as {
+    const { strategy, rectificationNotes, symbol, timeframe, useAi, executionAssumptions } = req.body as {
       strategy: TradingStrategy;
       rectificationNotes?: string;
       symbol?: string;
       timeframe?: string;
       useAi?: boolean;
+      executionAssumptions?: Partial<ExecutionAssumptions>;
     };
     if (!strategy) {
       res.status(400).json({ error: 'strategy is required.' });
       return;
     }
 
-    const shouldUseAi = useAi !== false && Boolean(process.env.GEMINI_API_KEY);
+    const generated = generateCanonicalPineV6(strategy, executionAssumptions);
+    const canonicalAudit = auditPineScriptAgainstIR(generated.pineCode, generated.ir);
+
+    // If the canonical IR is blocked, NEVER call Gemini to improvise executable Pine code.
+    if (generated.blocked) {
+      res.json({
+        code: generated.pineCode,
+        ir: generated.ir,
+        audit: canonicalAudit,
+        blocked: true,
+        blockedReasons: generated.blockedReasons,
+        codeFingerprint: generated.codeFingerprint,
+        specFingerprint: generated.specFingerprint,
+        comprehensionSummary: `Blocked by Phase 2B Canonical IR gate: ${generated.blockedReasons[0] || 'Unresolved or unsupported rules.'}`,
+        detectedEngineType: strategy.engineType,
+        visualSpec: strategy.visualSpec,
+        aiPowered: false,
+      });
+      return;
+    }
+
+    // Only invoke Gemini when the user explicitly supplied rectificationNotes; even then, audit output strictly against Canonical IR.
+    const shouldUseAi =
+      Boolean(rectificationNotes?.trim()) &&
+      useAi !== false &&
+      Boolean(process.env.GEMINI_API_KEY);
     if (shouldUseAi) {
-      try {
-        const aiResult = await generateOrRectifyPineWithGemini({
-          strategy,
-          rectificationNotes,
-          symbol,
-          timeframe,
-        });
+      const aiResult = await generateOrRectifyPineWithGemini({
+        strategy,
+        rectificationNotes,
+        symbol,
+        timeframe,
+      });
+      const aiAudit = auditPineScriptAgainstIR(aiResult.pineCode, generated.ir);
+      if (aiAudit.passed) {
         res.json({
           code: aiResult.pineCode,
+          ir: generated.ir,
+          audit: aiAudit,
+          blocked: false,
+          blockedReasons: [],
+          codeFingerprint: aiAudit.codeFingerprint,
+          specFingerprint: generated.specFingerprint,
           comprehensionSummary: aiResult.comprehensionSummary,
           detectedEngineType: aiResult.detectedEngineType,
           visualSpec: aiResult.visualSpec,
           aiPowered: true,
         });
         return;
-      } catch (aiErr) {
-        // Only fall back deterministically if not explicitly a user rectification prompt error
-        if (rectificationNotes?.trim()) {
-          throw aiErr;
-        }
       }
+      // Reject unverified AI Pine code instead of silently serving diverging logic
+      res.status(422).json({
+        error: `AI-generated Pine Script failed independent code-to-spec audit (${aiAudit.findings.length} finding(s)). Refusing unverified execution code.`,
+        audit: aiAudit,
+        ir: generated.ir,
+        canonicalFallbackCode: generated.pineCode,
+        blocked: true,
+      });
+      return;
     }
 
-    const code = generatePineScriptFromStrategy(strategy);
     const visualSpec = buildVisualSpecForStrategy(
       strategy.engineType,
       strategy.methodology,
       strategy.entryRules,
       strategy.description,
       strategy.params.fastPeriod,
+      undefined,
+      strategy.compilerSpec?.executable_logic?.indicators,
+      strategy.compilerSpec?.trading_tools,
     );
     res.json({
-      code,
-      comprehensionSummary: visualSpec.comprehensionNote,
+      code: generated.pineCode,
+      ir: generated.ir,
+      audit: canonicalAudit,
+      blocked: false,
+      blockedReasons: [],
+      codeFingerprint: generated.codeFingerprint,
+      specFingerprint: generated.specFingerprint,
+      comprehensionSummary: `Derived deterministically from Canonical IR v${generated.ir.irVersion} (spec ${generated.specFingerprint.slice(0, 12)}). Audit: ${canonicalAudit.status}.`,
       detectedEngineType: strategy.engineType,
       visualSpec,
       aiPowered: false,

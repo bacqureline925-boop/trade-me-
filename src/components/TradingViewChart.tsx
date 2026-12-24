@@ -41,8 +41,15 @@ import {
   isTimestampInSession,
 } from '../lib/sessionsShared';
 import {
+  analyzeHierarchicalMarketStructure,
+  formatTimeframeBadge,
+  type HierarchicalStructureEvent,
+  type QualifiedZone,
+} from '../lib/marketStructureEngine';
+import {
   TIMEFRAME_SHORT_LABELS,
   TIMEFRAME_TO_UDF_RESOLUTION,
+  type BacktestLifecycleState,
   type BacktestResult,
   type BacktestTrade,
   type ChartAppearanceConfig,
@@ -317,6 +324,10 @@ interface TradingViewChartProps {
   trades: TradeRecord[];
   backtestTrades?: BacktestTrade[];
   backtestResult?: BacktestResult | null;
+  backtestLifecycle?: BacktestLifecycleState;
+  backtestStatusMessage?: string | null;
+  backtestError?: string | null;
+  onRetryBacktest?: () => void;
   onDismissBacktestOverlay?: () => void;
   replayTrades?: ReplayTrade[];
   replaySelecting?: boolean;
@@ -350,24 +361,38 @@ interface PriceActionZone {
   id: string;
   kind: 'supply' | 'demand' | 'fvg_bull' | 'fvg_bear';
   startTime: number;
+  endTime?: number;
   topPrice: number;
   bottomPrice: number;
   label: string;
   isHtf?: boolean;
+  isActive: boolean;
+  isHistorical: boolean;
+  state: QualifiedZone['state'];
+  timeframe: Timeframe;
+  tier: QualifiedZone['tier'];
+  originRule: string;
+  sourceCitation: string;
+  mitigationPct: number;
+  invalidationReason?: string;
 }
 
 interface LiquidityPoolLine {
   id: string;
   kind: 'eqh' | 'eql';
   startTime: number;
+  endTime?: number;
+  swept: boolean;
   price: number;
   label: string;
+  timeframe: Timeframe;
 }
 
 interface StructureEvent {
   time: number;
   side: 'bull' | 'bear';
-  label: 'BOS' | 'CHOCH' | 'MSS' | 'SWEEP' | 'SETUP L' | 'SETUP S';
+  label: 'BOS' | 'CHOCH' | 'MSS' | 'SWEEP' | 'SETUP L' | 'SETUP S' | 'INT';
+  event?: HierarchicalStructureEvent;
 }
 
 interface AnchorPoint {
@@ -492,6 +517,10 @@ export function TradingViewChart({
   trades,
   backtestTrades = [],
   backtestResult = null,
+  backtestLifecycle = 'idle',
+  backtestStatusMessage = null,
+  backtestError = null,
+  onRetryBacktest,
   onDismissBacktestOverlay,
   replayTrades = [],
   replaySelecting = false,
@@ -571,6 +600,15 @@ export function TradingViewChart({
   } | null>(null);
   const [brushDraftPoints, setBrushDraftPoints] = useState<AnchorPoint[]>([]);
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [selectedBacktestTradeId, setSelectedBacktestTradeId] = useState<string | null>(null);
+  const [mtfLayers, setMtfLayers] = useState({
+    activeZones: true,
+    historicalZones: true,
+    externalStructure: true,
+    internalStructure: false,
+    liquidityEvents: true,
+    executedTrades: true,
+  });
   const [localLocked, setLocalLocked] = useState(false);
   const [strokeWidth, setStrokeWidth] = useState<1 | 2>(2);
   const [renderTick, setRenderTick] = useState(0);
@@ -818,369 +856,114 @@ export function TradingViewChart({
     );
   }, [activeStrategy]);
 
-  // Clean structural Supply/Demand zones & major untested S&R swings (no noisy BOS spam)
+  // Unified Hierarchical Multi-Timeframe Market Structure & Zone Lifecycle Engine (single source of truth)
+  const hierarchicalAnalysis = useMemo(() => {
+    if (!isPriceActionMode || bars.length < 24) return null;
+    return analyzeHierarchicalMarketStructure(bars, {
+      executionTimeframe: timeframe,
+      htfBars,
+      strategy: activeStrategy,
+    });
+  }, [isPriceActionMode, bars, htfBars, timeframe, activeStrategy]);
+
   const priceActionAnalysis = useMemo(() => {
-    if (!isPriceActionMode || bars.length < 24) {
+    if (!hierarchicalAnalysis) {
       return {
         zones: [] as PriceActionZone[],
         liquidityLines: [] as LiquidityPoolLine[],
         keyHigh: null as number | null,
         keyLow: null as number | null,
         events: [] as StructureEvent[],
+        structureLines: [] as HierarchicalStructureEvent[],
       };
     }
 
-    const lookbackBars = bars.slice(-130);
-    const pivotHalf = Math.max(
-      4,
-      Math.min(7, activeStrategy?.visualSpec?.swingLookback ? Math.round(activeStrategy.visualSpec.swingLookback / 2) : 5),
-    );
-
-    const swingHighs: Array<{ idx: number; bar: OHLCVBar }> = [];
-    const swingLows: Array<{ idx: number; bar: OHLCVBar }> = [];
-
-    for (let i = pivotHalf; i < lookbackBars.length - pivotHalf; i++) {
-      const cur = lookbackBars[i];
-      let isHigh = true;
-      let isLow = true;
-      for (let k = 1; k <= pivotHalf; k++) {
-        if (cur.high <= lookbackBars[i - k].high || cur.high < lookbackBars[i + k].high) {
-          isHigh = false;
-        }
-        if (cur.low >= lookbackBars[i - k].low || cur.low > lookbackBars[i + k].low) {
-          isLow = false;
-        }
-      }
-      if (isHigh) swingHighs.push({ idx: i, bar: cur });
-      if (isLow) swingLows.push({ idx: i, bar: cur });
-    }
-
-    const latestClose = lookbackBars[lookbackBars.length - 1].close;
-    const untestedHighs = swingHighs.filter((s) => s.bar.high >= latestClose * 0.999);
-    const untestedLows = swingLows.filter((s) => s.bar.low <= latestClose * 1.001);
-
-    const strategyText = [
-      activeStrategy?.name || '',
-      activeStrategy?.methodology || '',
-      activeStrategy?.description || '',
-      activeStrategy?.pineScript || '',
-      ...(activeStrategy?.entryRules || []),
-      ...(activeStrategy?.exitRules || []),
-    ]
-      .join(' ')
-      .toLowerCase();
-    const execConds = [
-      ...(activeStrategy?.compilerSpec?.executable_logic?.long_conditions ?? []),
-      ...(activeStrategy?.compilerSpec?.executable_logic?.short_conditions ?? []),
-    ];
-    const hasExecSpec = execConds.length > 0;
-    const mentionsFvg =
-      execConds.some((c) => c.type.startsWith('fvg_')) ||
-      /\b(fvg|fair value gap|imbalance)\b/i.test(strategyText);
-    const mentionsChoch =
-      execConds.some((c) => c.type.startsWith('choch_')) ||
-      /\b(choch|change of character|reversal|shift)\b/i.test(strategyText);
-    const mentionsMss = /\b(mss|market structure shift|displacement)\b/i.test(strategyText);
-    const mentionsLiquidity =
-      execConds.some((c) => c.type.startsWith('liquidity_sweep_')) ||
-      /\b(liquidity|sweep|eqh|eql|equal high|equal low|internal low|internal high|inducement|ssl|bsl)\b/i.test(
-        strategyText,
-      );
-    const mentionsSupplyDemandOrOb =
-      !hasExecSpec ||
-      execConds.some(
-        (c) =>
-          c.type.startsWith('supply_') ||
-          c.type.startsWith('demand_') ||
-          c.type.startsWith('order_block_') ||
-          c.type.startsWith('sr_level_'),
-      ) ||
-      /\b(supply|demand|order block|\bob\b|support|resistance)\b/i.test(strategyText);
-    const mentionsHtfD1 =
-      activeStrategy?.compilerSpec?.executable_logic?.htf_timeframe === '1d' ||
-      /\b(d1|daily|htf|higher time\s?frame|top[- ]?down)\b/i.test(strategyText);
-    const mentionsSetup = /\b(entry|confirmation|continuation|pullback|mitigation|retest|ce|consequent encroachment)\b/i.test(strategyText);
-
-    const zones: PriceActionZone[] = [];
-    const liquidityLines: LiquidityPoolLine[] = [];
     const showZones = activeStrategy?.visualSpec?.showZones ?? true;
+    const zones: PriceActionZone[] = [];
     if (showZones) {
-      if (mentionsSupplyDemandOrOb) {
-        const topSupply = untestedHighs[untestedHighs.length - 1] ?? swingHighs[swingHighs.length - 1];
-        if (topSupply) {
-          const bodyTop = Math.max(topSupply.bar.open, topSupply.bar.close);
-          zones.push({
-            id: `supply-${topSupply.bar.time}`,
-            kind: 'supply',
-            startTime: topSupply.bar.time,
-            topPrice: topSupply.bar.high,
-            bottomPrice: Math.min(bodyTop, topSupply.bar.high - (topSupply.bar.high - topSupply.bar.low) * 0.32),
-            label: 'SUPPLY / OB',
-          });
-        }
-        const topDemand = untestedLows[untestedLows.length - 1] ?? swingLows[swingLows.length - 1];
-        if (topDemand) {
-          const bodyBot = Math.min(topDemand.bar.open, topDemand.bar.close);
-          zones.push({
-            id: `demand-${topDemand.bar.time}`,
-            kind: 'demand',
-            startTime: topDemand.bar.time,
-            topPrice: Math.max(bodyBot, topDemand.bar.low + (topDemand.bar.high - topDemand.bar.low) * 0.32),
-            bottomPrice: topDemand.bar.low,
-            label: 'DEMAND / OB',
-          });
-        }
-      }
-
-      // Detect most recent unmitigated FVG if explicitly referenced in the strategy
-      if (mentionsFvg && lookbackBars.length >= 10) {
-        for (let i = lookbackBars.length - 2; i >= 3; i--) {
-          const b0 = lookbackBars[i - 2];
-          const b2 = lookbackBars[i];
-          if (b2.low > b0.high && b2.low - b0.high > latestClose * 0.0005) {
-            const mitigated = lookbackBars.slice(i + 1).some((after) => after.low <= b0.high);
-            if (!mitigated) {
-              zones.push({
-                id: `fvg-bull-${b0.time}`,
-                kind: 'fvg_bull',
-                startTime: lookbackBars[i - 1].time,
-                topPrice: b2.low,
-                bottomPrice: b0.high,
-                label: 'FVG +',
-              });
-              break;
-            }
-          }
-          if (b2.high < b0.low && b0.low - b2.high > latestClose * 0.0005) {
-            const mitigated = lookbackBars.slice(i + 1).some((after) => after.high >= b0.low);
-            if (!mitigated) {
-              zones.push({
-                id: `fvg-bear-${b0.time}`,
-                kind: 'fvg_bear',
-                startTime: lookbackBars[i - 1].time,
-                topPrice: b0.low,
-                bottomPrice: b2.high,
-                label: 'FVG -',
-              });
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    // Equal Highs / Equal Lows liquidity pools when referenced by the strategy
-    if (mentionsLiquidity || activeStrategy?.visualSpec?.showLiquiditySweeps) {
-      const eqTol = latestClose * 0.0012;
-      for (let i = swingHighs.length - 1; i >= 1; i--) {
-        const a = swingHighs[i];
-        const b = swingHighs[i - 1];
-        if (Math.abs(a.bar.high - b.bar.high) <= eqTol) {
-          liquidityLines.push({
-            id: `eqh-${b.bar.time}`,
-            kind: 'eqh',
-            startTime: b.bar.time,
-            price: Math.max(a.bar.high, b.bar.high),
-            label: 'EQH LIQ',
-          });
-          break;
-        }
-      }
-      for (let i = swingLows.length - 1; i >= 1; i--) {
-        const a = swingLows[i];
-        const b = swingLows[i - 1];
-        if (Math.abs(a.bar.low - b.bar.low) <= eqTol) {
-          liquidityLines.push({
-            id: `eql-${b.bar.time}`,
-            kind: 'eql',
-            startTime: b.bar.time,
-            price: Math.min(a.bar.low, b.bar.low),
-            label: 'EQL LIQ',
-          });
-          break;
-        }
-      }
-    }
-
-    // Only place dashed KEY RES / KEY SUP lines when they are distinct from drawn Supply/Demand zones
-    const rawKeyHigh = untestedHighs.length
-      ? untestedHighs[untestedHighs.length - 1].bar.high
-      : swingHighs.length
-        ? swingHighs[swingHighs.length - 1].bar.high
-        : Math.max(...lookbackBars.map((b) => b.high));
-    const rawKeyLow = untestedLows.length
-      ? untestedLows[untestedLows.length - 1].bar.low
-      : swingLows.length
-        ? swingLows[swingLows.length - 1].bar.low
-        : Math.min(...lookbackBars.map((b) => b.low));
-
-    const supplyZone = zones.find((z) => z.kind === 'supply');
-    const demandZone = zones.find((z) => z.kind === 'demand');
-    const keyHigh =
-      supplyZone && Math.abs(supplyZone.topPrice - rawKeyHigh) <= rawKeyHigh * 0.0008
-        ? null
-        : rawKeyHigh;
-    const keyLow =
-      demandZone && Math.abs(demandZone.bottomPrice - rawKeyLow) <= rawKeyLow * 0.0008
-        ? null
-        : rawKeyLow;
-
-    const showBos = activeStrategy?.visualSpec?.showBosMarkers ?? true;
-    const showSweeps = activeStrategy?.visualSpec?.showLiquiditySweeps ?? true;
-    const maxLabels = Math.max(5, Math.min(10, (activeStrategy?.visualSpec?.maxStructureLabels ?? 4) + 3));
-
-    const events: StructureEvent[] = [];
-    if (showBos || showSweeps || mentionsChoch || mentionsMss || mentionsSetup) {
-      let lastBrokenHighIdx = -1;
-      let lastBrokenLowIdx = -1;
-      let lastEventIdx = -999;
-      let trendDir: 'bull' | 'bear' | 'none' = 'none';
-      let recentSweepSide: 'bull' | 'bear' | null = null;
-      let recentSweepIdx = -999;
-
-      for (let i = pivotHalf * 2 + 2; i < lookbackBars.length; i++) {
-        if (i - lastEventIdx < 8) continue;
-        const b = lookbackBars[i];
-        const prev = lookbackBars[i - 1];
-        const range = Math.max(1e-8, b.high - b.low);
-        const body = Math.abs(b.close - b.open);
-
-        const priorH = swingHighs.filter((s) => s.idx < i - pivotHalf);
-        const priorL = swingLows.filter((s) => s.idx < i - pivotHalf);
-        const lastH = priorH[priorH.length - 1];
-        const lastL = priorL[priorL.length - 1];
-
-        if (lastH && lastH.idx !== lastBrokenHighIdx) {
-          if (showBos && b.close > lastH.bar.high && prev.close <= lastH.bar.high && body >= range * 0.45) {
-            const isReversal = trendDir === 'bear';
-            const isDisplacement = body >= range * 0.68 && i - recentSweepIdx <= 18 && recentSweepSide === 'bull';
-            const label: StructureEvent['label'] =
-              isDisplacement && mentionsMss
-                ? 'MSS'
-                : isReversal && (mentionsChoch || !mentionsMss)
-                  ? 'CHOCH'
-                  : 'BOS';
-            events.push({ time: b.time, side: 'bull', label });
-            trendDir = 'bull';
-            lastBrokenHighIdx = lastH.idx;
-            lastEventIdx = i;
-            continue;
-          }
-          if (showSweeps && b.high > lastH.bar.high && b.close < lastH.bar.high) {
-            events.push({ time: b.time, side: 'bear', label: 'SWEEP' });
-            recentSweepSide = 'bear';
-            recentSweepIdx = i;
-            lastBrokenHighIdx = lastH.idx;
-            lastEventIdx = i;
-            continue;
-          }
-        }
-        if (lastL && lastL.idx !== lastBrokenLowIdx) {
-          if (showBos && b.close < lastL.bar.low && prev.close >= lastL.bar.low && body >= range * 0.45) {
-            const isReversal = trendDir === 'bull';
-            const isDisplacement = body >= range * 0.68 && i - recentSweepIdx <= 18 && recentSweepSide === 'bear';
-            const label: StructureEvent['label'] =
-              isDisplacement && mentionsMss
-                ? 'MSS'
-                : isReversal && (mentionsChoch || !mentionsMss)
-                  ? 'CHOCH'
-                  : 'BOS';
-            events.push({ time: b.time, side: 'bear', label });
-            trendDir = 'bear';
-            lastBrokenLowIdx = lastL.idx;
-            lastEventIdx = i;
-            continue;
-          }
-          if (showSweeps && b.low < lastL.bar.low && b.close > lastL.bar.low) {
-            events.push({ time: b.time, side: 'bull', label: 'SWEEP' });
-            recentSweepSide = 'bull';
-            recentSweepIdx = i;
-            lastBrokenLowIdx = lastL.idx;
-            lastEventIdx = i;
-            continue;
-          }
-        }
-
-        // Strategy entry setup confirmation after liquidity sweep in prevailing trend direction
-        if (
-          mentionsSetup &&
-          recentSweepSide &&
-          i - recentSweepIdx >= 1 &&
-          i - recentSweepIdx <= 6
-        ) {
-          if (recentSweepSide === 'bull' && b.close > prev.high && b.close > b.open && trendDir !== 'bear') {
-            events.push({ time: b.time, side: 'bull', label: 'SETUP L' });
-            recentSweepSide = null;
-            lastEventIdx = i;
-            continue;
-          }
-          if (recentSweepSide === 'bear' && b.close < prev.low && b.close < b.open && trendDir !== 'bull') {
-            events.push({ time: b.time, side: 'bear', label: 'SETUP S' });
-            recentSweepSide = null;
-            lastEventIdx = i;
-            continue;
-          }
-        }
-      }
-    }
-
-    const isIntradayView = !['1d', '1w', '1M', '3M', '6M', '12M'].includes(timeframe);
-    if (showZones && mentionsHtfD1 && isIntradayView && htfBars.length >= 20) {
-      // Preserve Daily (D1) Supply & Demand zones anchored at exact daily coordinates when dropping to intraday timeframes
-      const htfLookback = htfBars.slice(-180);
-      const htfPivot = 4;
-      const htfHighs: OHLCVBar[] = [];
-      const htfLows: OHLCVBar[] = [];
-      for (let i = htfPivot; i < htfLookback.length - htfPivot; i++) {
-        const cur = htfLookback[i];
-        let isH = true;
-        let isL = true;
-        for (let k = 1; k <= htfPivot; k++) {
-          if (cur.high <= htfLookback[i - k].high || cur.high < htfLookback[i + k].high) isH = false;
-          if (cur.low >= htfLookback[i - k].low || cur.low > htfLookback[i + k].low) isL = false;
-        }
-        if (isH) htfHighs.push(cur);
-        if (isL) htfLows.push(cur);
-      }
-      const htfLatest = htfLookback[htfLookback.length - 1].close;
-      const htfUntestedH = htfHighs.filter((b) => b.high >= htfLatest * 0.998);
-      const htfUntestedL = htfLows.filter((b) => b.low <= htfLatest * 1.002);
-      const d1Supply = htfUntestedH[htfUntestedH.length - 1] ?? htfHighs[htfHighs.length - 1];
-      const d1Demand = htfUntestedL[htfUntestedL.length - 1] ?? htfLows[htfLows.length - 1];
-      if (d1Supply) {
-        const bodyTop = Math.max(d1Supply.open, d1Supply.close);
+      for (const z of hierarchicalAnalysis.zones) {
+        if (z.isActive && !mtfLayers.activeZones) continue;
+        if (z.isHistorical && !mtfLayers.historicalZones) continue;
+        const mappedKind: PriceActionZone['kind'] =
+          z.kind === 'fvg_bull'
+            ? 'fvg_bull'
+            : z.kind === 'fvg_bear'
+              ? 'fvg_bear'
+              : z.direction === 'bear'
+                ? 'supply'
+                : 'demand';
         zones.push({
-          id: `d1-supply-${d1Supply.time}`,
-          kind: 'supply',
-          startTime: d1Supply.time,
-          topPrice: d1Supply.high,
-          bottomPrice: Math.min(bodyTop, d1Supply.high - (d1Supply.high - d1Supply.low) * 0.3),
-          label: 'D1 SUPPLY / OB',
-          isHtf: true,
-        });
-      }
-      if (d1Demand) {
-        const bodyBot = Math.min(d1Demand.open, d1Demand.close);
-        zones.push({
-          id: `d1-demand-${d1Demand.time}`,
-          kind: 'demand',
-          startTime: d1Demand.time,
-          topPrice: Math.max(bodyBot, d1Demand.low + (d1Demand.high - d1Demand.low) * 0.3),
-          bottomPrice: d1Demand.low,
-          label: 'D1 DEMAND / OB',
-          isHtf: true,
+          id: z.id,
+          kind: mappedKind,
+          startTime: z.formedTime,
+          endTime: z.endTime,
+          topPrice: z.topPrice,
+          bottomPrice: z.bottomPrice,
+          label: z.label,
+          isHtf: z.tier === 'external' && z.timeframe !== timeframe,
+          isActive: z.isActive,
+          isHistorical: z.isHistorical,
+          state: z.state,
+          timeframe: z.timeframe,
+          tier: z.tier,
+          originRule: z.originRule,
+          sourceCitation: z.sourceCitation,
+          mitigationPct: z.mitigationPct,
+          invalidationReason: z.invalidationReason,
         });
       }
     }
+
+    const liquidityLines: LiquidityPoolLine[] = mtfLayers.liquidityEvents
+      ? hierarchicalAnalysis.liquidityPools.map((p) => ({
+          id: p.id,
+          kind: p.kind,
+          startTime: p.firstTime,
+          endTime: p.sweptTime,
+          swept: p.swept,
+          price: p.price,
+          label: p.swept ? `${p.label} (Swept)` : p.label,
+          timeframe: p.timeframe,
+        }))
+      : [];
+
+    const filteredStructure = hierarchicalAnalysis.allEvents.filter((ev) => {
+      if (ev.kind === 'SWEEP') return mtfLayers.liquidityEvents;
+      if (ev.tier === 'external' && !ev.isInternalShift) return mtfLayers.externalStructure;
+      return mtfLayers.internalStructure;
+    });
+
+    const maxEvents = Math.max(10, Math.min(28, (activeStrategy?.visualSpec?.maxStructureLabels ?? 4) * 4));
+    const keptEvents = filteredStructure.slice(-maxEvents);
+
+    const events: StructureEvent[] = keptEvents.map((ev) => ({
+      time: ev.breakBarTime,
+      side: ev.direction,
+      label:
+        ev.kind === 'BOS'
+          ? 'BOS'
+          : ev.kind === 'CHOCH'
+            ? 'CHOCH'
+            : ev.kind === 'MSS'
+              ? 'MSS'
+              : ev.kind === 'SWEEP'
+                ? 'SWEEP'
+                : 'INT',
+      event: ev,
+    }));
+
+    const keyHigh = hierarchicalAnalysis.executionTimeframeState.protectedHigh;
+    const keyLow = hierarchicalAnalysis.executionTimeframeState.protectedLow;
 
     return {
       zones,
       liquidityLines,
       keyHigh,
       keyLow,
-      events: events.slice(-maxLabels),
+      events,
+      structureLines: keptEvents.filter((e) => e.kind !== 'SWEEP' && e.kind !== 'UNCONFIRMED_BREAK'),
     };
-  }, [isPriceActionMode, bars, htfBars, timeframe, activeStrategy]);
+  }, [hierarchicalAnalysis, activeStrategy, timeframe, mtfLayers]);
 
   // Strategy-Driven Trading Tools Analysis (Fibonacci Retracement & Trendlines/Channels from activeStrategy)
   const strategyToolsAnalysis = useMemo(() => {
@@ -2076,32 +1859,42 @@ export function TradingViewChart({
         } else if (ev.label === 'SETUP S') {
           color = '#E11D48';
           shape = 'arrowDown';
+        } else if (ev.label === 'INT') {
+          color = '#94A3B8';
+          shape = 'circle';
         }
         markers.push({
           time: ev.time as UTCTimestamp,
           position: ev.side === 'bull' ? 'belowBar' : 'aboveBar',
           color,
           shape,
-          text,
+          text:
+            ev.event && ev.event.isInternalShift && ev.label === 'CHOCH'
+              ? 'CHoCH(i)'
+              : ev.event && ev.event.timeframe !== timeframe && (ev.label === 'BOS' || ev.label === 'CHOCH')
+                ? `${formatTimeframeBadge(ev.event.timeframe)} ${ev.label}`
+                : text,
         });
       }
     }
 
-    for (const bt of backtestTrades) {
-      markers.push({
-        time: bt.entryTime as UTCTimestamp,
-        position: bt.side === 'LONG' ? 'belowBar' : 'aboveBar',
-        color: bt.side === 'LONG' ? '#089981' : '#F23645',
-        shape: bt.side === 'LONG' ? 'arrowUp' : 'arrowDown',
-        text: bt.side === 'LONG' ? 'B' : 'S',
-      });
-      markers.push({
-        time: bt.exitTime as UTCTimestamp,
-        position: bt.side === 'LONG' ? 'aboveBar' : 'belowBar',
-        color: bt.pnl >= 0 ? '#089981' : '#F23645',
-        shape: 'square',
-        text: bt.pnl >= 0 ? `+${bt.rMultiple}R` : `${bt.rMultiple}R`,
-      });
+    if (mtfLayers.executedTrades) {
+      for (const bt of backtestTrades) {
+        markers.push({
+          time: bt.entryTime as UTCTimestamp,
+          position: bt.side === 'LONG' ? 'belowBar' : 'aboveBar',
+          color: bt.side === 'LONG' ? '#089981' : '#F23645',
+          shape: bt.side === 'LONG' ? 'arrowUp' : 'arrowDown',
+          text: bt.side === 'LONG' ? 'LONG' : 'SHORT',
+        });
+        markers.push({
+          time: bt.exitTime as UTCTimestamp,
+          position: bt.side === 'LONG' ? 'aboveBar' : 'belowBar',
+          color: bt.pnl >= 0 ? '#089981' : '#F23645',
+          shape: 'square',
+          text: bt.pnl >= 0 ? `+${bt.rMultiple}R` : `${bt.rMultiple}R`,
+        });
+      }
     }
 
     for (const rt of replayTrades) {
@@ -2206,6 +1999,7 @@ export function TradingViewChart({
     isPriceActionMode,
     activeStrategy,
     priceActionAnalysis,
+    mtfLayers.executedTrades,
   ]);
 
   const lastAppliedFocusRef = useRef<string>('');
@@ -3017,7 +2811,9 @@ export function TradingViewChart({
         const botRaw = Math.max(yTop, yBot);
         if (botRaw < 0 || topRaw > plotBottom) return null;
         const x1 = rawX1 == null ? 0 : rawX1;
-        const x2 = Math.max(x1 + 16, targetEndX);
+        // Historical / invalidated / mitigated zones MUST terminate cleanly at their exact endTime!
+        const rawEndX = z.endTime ? anchorTimeToX(z.endTime) : null;
+        const x2 = z.endTime && rawEndX !== null ? Math.max(x1 + 14, rawEndX) : Math.max(x1 + 16, targetEndX);
         if (x2 < -100 || x1 > plotRight + 100) return null;
         const zWidth = x2 - x1;
         const height = Math.max(4, botRaw - topRaw);
@@ -3032,6 +2828,100 @@ export function TradingViewChart({
       })
       .filter((v): v is NonNullable<typeof v> => v !== null);
   }, [chartMode, renderTick, priceActionAnalysis.zones, anchorTimeToX, latestBar]);
+
+  // Precise horizontal structure lines connecting originating swing point to confirmed break
+  const projectedStructureLines = useMemo(() => {
+    void renderTick;
+    if (chartMode !== 'strategy' || !mainSeriesRef.current || priceActionAnalysis.structureLines.length === 0) {
+      return [];
+    }
+    const ms = mainSeriesRef.current;
+    const totalWidth = containerRef.current?.clientWidth ?? 800;
+    const rightScaleWidth = Math.max(84, chartRef.current?.priceScale('right').width() || 84);
+    const plotRight = Math.max(80, totalWidth - rightScaleWidth);
+
+    return priceActionAnalysis.structureLines
+      .map((ev) => {
+        const x1 = anchorTimeToX(ev.swingTime);
+        const x2 = anchorTimeToX(ev.breakBarTime);
+        const y = ms.priceToCoordinate(ev.levelPrice);
+        if (y == null || x2 == null) return null;
+        const startX = x1 == null ? Math.max(0, x2 - 90) : x1;
+        if (Math.max(startX, x2) < -60 || Math.min(startX, x2) > plotRight + 60) return null;
+        if (Math.abs(x2 - startX) < 6) return null;
+        const isBull = ev.direction === 'bull';
+        const isExternal = ev.tier === 'external' && !ev.isInternalShift;
+        const tfTag = ev.timeframe !== timeframe ? `${formatTimeframeBadge(ev.timeframe)} ` : '';
+        const text =
+          ev.kind === 'CHOCH' && ev.isInternalShift
+            ? `${tfTag}CHoCH (Int)`
+            : ev.kind === 'INTERNAL_SHIFT'
+              ? `${tfTag}Shift`
+              : `${tfTag}${ev.kind}`;
+        return {
+          id: ev.id,
+          x1: startX,
+          x2,
+          y,
+          text,
+          isBull,
+          isExternal,
+          isInternalShift: ev.isInternalShift,
+          explanation: ev.explanation,
+          color:
+            ev.kind === 'CHOCH' || ev.kind === 'INTERNAL_SHIFT'
+              ? isExternal
+                ? '#7C3AED'
+                : '#94A3B8'
+              : ev.kind === 'MSS'
+                ? '#0D9488'
+                : isBull
+                  ? '#059669'
+                  : '#DC2626',
+        };
+      })
+      .filter((v): v is NonNullable<typeof v> => v !== null);
+  }, [chartMode, renderTick, priceActionAnalysis.structureLines, anchorTimeToX, timeframe]);
+
+  // Automatic TradingView Long/Short Position Tool boxes bound 1:1 to canonical backtestTrades
+  const projectedTradePositions = useMemo(() => {
+    void renderTick;
+    if (
+      chartMode !== 'strategy' ||
+      !mtfLayers.executedTrades ||
+      !mainSeriesRef.current ||
+      backtestTrades.length === 0
+    ) {
+      return [];
+    }
+    const ms = mainSeriesRef.current;
+    const totalWidth = containerRef.current?.clientWidth ?? 800;
+    const rightScaleWidth = Math.max(84, chartRef.current?.priceScale('right').width() || 84);
+    const plotRight = Math.max(80, totalWidth - rightScaleWidth);
+
+    return backtestTrades
+      .map((t) => {
+        const x1 = anchorTimeToX(t.entryTime);
+        const x2Raw = anchorTimeToX(t.exitTime);
+        const yEntry = ms.priceToCoordinate(t.entryPrice);
+        const ySl = ms.priceToCoordinate(t.stopLoss);
+        const yTp = ms.priceToCoordinate(t.takeProfit);
+        if (x1 == null || yEntry == null || ySl == null || yTp == null) return null;
+        const x2 = x2Raw == null ? Math.min(plotRight - 8, x1 + 48) : Math.max(x1 + 14, x2Raw);
+        if (x2 < -100 || x1 > plotRight + 100) return null;
+        return {
+          trade: t,
+          x: x1,
+          width: Math.max(18, x2 - x1),
+          yEntry,
+          tpTop: Math.min(yEntry, yTp),
+          tpHeight: Math.max(2, Math.abs(yTp - yEntry)),
+          slTop: Math.min(yEntry, ySl),
+          slHeight: Math.max(2, Math.abs(ySl - yEntry)),
+        };
+      })
+      .filter((v): v is NonNullable<typeof v> => v !== null);
+  }, [chartMode, renderTick, mtfLayers.executedTrades, backtestTrades, anchorTimeToX]);
 
   // Precompute session bar groups ONCE per bars/symbol/timeframe change (never per pan/zoom frame!)
   const sessionGroups = useMemo(() => {
@@ -3827,14 +3717,24 @@ export function TradingViewChart({
                     z.label,
                   );
                   const strokeColor = z.isHtf ? defaultStroke : override.color;
-                  const fillColor = hexToRgba(strokeColor, z.isHtf ? 0.14 : 0.12);
-                  const displayLabel = z.isHtf ? z.label : override.label;
+                  const fillColor = hexToRgba(
+                    strokeColor,
+                    z.isHistorical ? 0.05 : z.isHtf ? 0.14 : 0.12,
+                  );
+                  const displayLabel = z.isHistorical
+                    ? `${z.label} · ${z.state === 'fully_mitigated' ? 'MIT' : z.state === 'invalidated' ? 'INV' : 'EXP'}`
+                    : z.isHtf
+                      ? z.label
+                      : override.label;
                   const textColor = strokeColor;
                   const labelY = Math.max(40, Math.min(sessionOverlays.plotBottom - 6, z.y + Math.min(11, Math.max(8, z.height - 2))));
-                  const labelX = Math.max(z.x + 8, Math.min(sessionOverlays.plotRight - 10, z.x + z.width - 8));
+                  const labelX = Math.max(z.x + 8, Math.min(sessionOverlays.plotRight - 10, z.x + z.width - 6));
 
                   return (
-                    <g key={z.id}>
+                    <g key={z.id} opacity={z.isHistorical ? 0.62 : 1}>
+                      <title>
+                        {`${z.label} [${z.state.toUpperCase()}] · ${z.originRule} · Mitigation: ${z.mitigationPct}% · Citation: ${z.sourceCitation}${z.invalidationReason ? ` · ${z.invalidationReason}` : ''}`}
+                      </title>
                       <rect
                         x={z.x}
                         y={z.y}
@@ -3842,19 +3742,95 @@ export function TradingViewChart({
                         height={z.height}
                         fill={fillColor}
                         stroke={strokeColor}
-                        strokeWidth={z.isHtf ? 1.5 : 1.1}
+                        strokeWidth={z.isHtf ? 1.5 : z.isHistorical ? 0.8 : 1.1}
+                        strokeDasharray={z.isHistorical ? '4 3' : undefined}
                       />
-                      <text
-                        x={labelX}
-                        y={labelY}
-                        textAnchor="end"
-                        fill={textColor}
-                        fontSize="9"
-                        fontWeight="700"
-                        fontFamily="monospace"
-                      >
-                        {displayLabel}
-                      </text>
+                      {z.width >= 38 && (
+                        <text
+                          x={labelX}
+                          y={labelY}
+                          textAnchor="end"
+                          fill={textColor}
+                          fontSize="8.5"
+                          fontWeight={z.isHistorical ? '500' : '700'}
+                          fontFamily="monospace"
+                        >
+                          {displayLabel}
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+
+                {/* Precise Horizontal Market Structure Break Lines (External vs Internal hierarchy) */}
+                {projectedStructureLines.map((sl) => (
+                  <g key={sl.id} opacity={sl.isExternal ? 0.92 : 0.65}>
+                    <title>{sl.explanation}</title>
+                    <line
+                      x1={sl.x1}
+                      y1={sl.y}
+                      x2={sl.x2}
+                      y2={sl.y}
+                      stroke={sl.color}
+                      strokeWidth={sl.isExternal ? 1.5 : 0.95}
+                      strokeDasharray={sl.isExternal ? '5 3' : '2 3'}
+                    />
+                    <text
+                      x={(sl.x1 + sl.x2) / 2}
+                      y={sl.y + (sl.isBull ? -4 : 10)}
+                      textAnchor="middle"
+                      fill={sl.color}
+                      fontSize={sl.isExternal ? '9' : '8'}
+                      fontWeight={sl.isExternal ? '700' : '600'}
+                      fontFamily="monospace"
+                    >
+                      {sl.text}
+                    </text>
+                  </g>
+                ))}
+
+                {/* Automatic TradingView Long/Short Position Tool Boxes (1:1 bound to executed BacktestTrades) */}
+                {projectedTradePositions.map((pos) => {
+                  const t = pos.trade;
+                  const isSelected = selectedBacktestTradeId === t.id;
+                  return (
+                    <g
+                      key={`pos-${t.id}`}
+                      style={{ cursor: 'pointer', pointerEvents: 'all' }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedBacktestTradeId(isSelected ? null : t.id);
+                      }}
+                    >
+                      <title>
+                        {`${t.side} @ ${t.entryPrice} | SL: ${t.stopLoss} | TP: ${t.takeProfit} | Qty: ${t.quantity} | PnL: ${t.pnl >= 0 ? '+' : ''}$${t.pnl.toFixed(2)} (${t.rMultiple}R) | ${t.explanation || t.signalRule}`}
+                      </title>
+                      <rect
+                        x={pos.x}
+                        y={pos.tpTop}
+                        width={pos.width}
+                        height={pos.tpHeight}
+                        fill="rgba(8, 153, 129, 0.16)"
+                        stroke="#089981"
+                        strokeWidth={isSelected ? 1.6 : 0.8}
+                      />
+                      <rect
+                        x={pos.x}
+                        y={pos.slTop}
+                        width={pos.width}
+                        height={pos.slHeight}
+                        fill="rgba(242, 54, 69, 0.16)"
+                        stroke="#F23645"
+                        strokeWidth={isSelected ? 1.6 : 0.8}
+                      />
+                      <line
+                        x1={pos.x}
+                        y1={pos.yEntry}
+                        x2={pos.x + pos.width}
+                        y2={pos.yEntry}
+                        stroke={t.side === 'LONG' ? '#089981' : '#F23645'}
+                        strokeWidth={isSelected ? 1.8 : 1.1}
+                      />
                     </g>
                   );
                 })}
@@ -4035,8 +4011,117 @@ export function TradingViewChart({
               />
             )}
 
-            {/* On-Chart Backtest Summary Chip */}
-            {backtestResult && !compact && !replayActive && (
+            {/* Hierarchical MTF Bias & Layer Visibility Strip */}
+            {isPriceActionMode && hierarchicalAnalysis && !compact && !replayActive && (
+              <div className="absolute top-11 left-3 z-30 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                <div className="bg-white/95 dark:bg-[#1E222D]/95 border border-[#E0E3EB] dark:border-[#2A2E39] shadow-sm rounded px-2 py-1 flex items-center gap-1.5">
+                  <span className="text-[#787B86] uppercase">
+                    {formatTimeframeBadge(hierarchicalAnalysis.hierarchy.biasTimeframe)}
+                  </span>
+                  <span
+                    className={`font-bold uppercase ${
+                      hierarchicalAnalysis.biasTimeframeState.bias === 'bullish'
+                        ? 'text-[#089981]'
+                        : hierarchicalAnalysis.biasTimeframeState.bias === 'bearish'
+                          ? 'text-[#F23645]'
+                          : 'text-[#787B86]'
+                    }`}
+                  >
+                    {hierarchicalAnalysis.biasTimeframeState.bias}
+                  </span>
+                  {hierarchicalAnalysis.hierarchy.isMultiTimeframe && (
+                    <>
+                      <span className="text-[#787B86]">·</span>
+                      <span className="text-[#787B86] uppercase">
+                        {formatTimeframeBadge(timeframe)}
+                      </span>
+                      <span
+                        className={`font-semibold uppercase ${
+                          hierarchicalAnalysis.alignmentStatus === 'internal_pullback'
+                            ? 'text-[#F59E0B]'
+                            : hierarchicalAnalysis.executionTimeframeState.bias === 'bullish'
+                              ? 'text-[#089981]'
+                              : hierarchicalAnalysis.executionTimeframeState.bias === 'bearish'
+                                ? 'text-[#F23645]'
+                                : 'text-[#787B86]'
+                        }`}
+                      >
+                        {hierarchicalAnalysis.alignmentStatus === 'internal_pullback'
+                          ? `${hierarchicalAnalysis.executionTimeframeState.bias} (Pullback)`
+                          : hierarchicalAnalysis.executionTimeframeState.bias}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="bg-white/90 dark:bg-[#1E222D]/90 border border-[#E0E3EB] dark:border-[#2A2E39] shadow-sm rounded px-1.5 py-0.5 flex items-center gap-1">
+                  {(
+                    [
+                      ['activeZones', 'Zones'],
+                      ['historicalZones', 'Hist'],
+                      ['externalStructure', 'Ext'],
+                      ['internalStructure', 'Int'],
+                      ['liquidityEvents', 'Liq'],
+                      ['executedTrades', 'Trades'],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setMtfLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
+                      className={`px-1.5 py-0.5 rounded transition-colors ${
+                        mtfLayers[key]
+                          ? 'bg-[#2962FF]/15 text-[#2962FF] font-semibold'
+                          : 'text-[#787B86] hover:text-[#131722] dark:hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Selected Executed Trade Position Inspector Card */}
+            {selectedBacktestTradeId && (() => {
+              const t = backtestTrades.find((bt) => bt.id === selectedBacktestTradeId);
+              if (!t) return null;
+              return (
+                <div className="absolute bottom-14 left-3 z-40 w-[300px] bg-white/98 dark:bg-[#1E222D]/98 border border-[#E0E3EB] dark:border-[#2A2E39] shadow-lg rounded-md p-2.5 text-[11px] font-mono">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className={`font-bold ${t.side === 'LONG' ? 'text-[#089981]' : 'text-[#F23645]'}`}>
+                      {t.side} · {t.exitReason.replace('_', ' ')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedBacktestTradeId(null)}
+                      className="text-[#787B86] hover:text-[#131722] dark:hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] text-[#131722] dark:text-[#D1D4DC]">
+                    <span>Entry: {fmtPrice(t.entryPrice, precision)}</span>
+                    <span>Exit: {fmtPrice(t.exitPrice, precision)}</span>
+                    <span>SL: {fmtPrice(t.stopLoss, precision)}</span>
+                    <span>TP: {fmtPrice(t.takeProfit, precision)}</span>
+                    <span>Qty: {t.quantity}</span>
+                    <span>Risk: ${t.riskAmount ?? 0}</span>
+                    <span>R:R: {t.plannedRr ? `1:${t.plannedRr}` : '—'}</span>
+                    <span className={t.pnl >= 0 ? 'text-[#089981] font-semibold' : 'text-[#F23645] font-semibold'}>
+                      PnL: {t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)} ({t.rMultiple}R)
+                    </span>
+                  </div>
+                  {t.explanation && (
+                    <p className="mt-1.5 pt-1.5 border-t border-[#E0E3EB] dark:border-[#2A2E39] text-[10px] leading-snug text-[#787B86] font-sans">
+                      {t.explanation}
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
+
+            {/* On-Chart Backtest Summary / Lifecycle Chip */}
+            {backtestResult && !compact && !replayActive ? (
               <div className="absolute bottom-3 left-3 z-30 max-w-[calc(100%-160px)] bg-white/95 dark:bg-[#1E222D]/95 border border-[#E0E3EB] dark:border-[#2A2E39] shadow-sm rounded-md px-2.5 py-1.5 flex items-center gap-2 text-[11px] font-mono tabular-nums">
                 <span
                   className={`font-semibold ${
@@ -4047,7 +4132,9 @@ export function TradingViewChart({
                         : 'text-[#F23645]'
                   }`}
                 >
-                  Backtest: {backtestResult.winRate}% Win
+                  Backtest ({backtestResult.timeframe.toUpperCase()} · $
+                  {(backtestResult.configUsed?.initialCapital ?? backtestResult.initialCapital).toLocaleString()}):{' '}
+                  {backtestResult.winRate}% Win
                 </span>
                 <span className="text-[#787B86]">·</span>
                 <span className={backtestResult.totalReturnPct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'}>
@@ -4062,6 +4149,14 @@ export function TradingViewChart({
                 <span className="text-[#131722] dark:text-[#D1D4DC]">
                   {backtestResult.totalTrades} trades
                 </span>
+                {backtestResult.totalTrades === 0 && backtestResult.diagnostics?.summary && (
+                  <span
+                    className="text-[#F59E0B] hidden lg:inline truncate max-w-[220px]"
+                    title={backtestResult.diagnostics.summary}
+                  >
+                    · {backtestResult.diagnostics.qualifiedZonesDetected} zones evaluated
+                  </span>
+                )}
                 <span className="text-[#787B86] hidden md:inline">·</span>
                 <span className="text-[#787B86] hidden md:inline uppercase">
                   {backtestResult.verdict.replace('_', ' ')}
@@ -4077,6 +4172,41 @@ export function TradingViewChart({
                   </button>
                 )}
               </div>
+            ) : (
+              !compact &&
+              !replayActive &&
+              (backtestLifecycle === 'running' ||
+                backtestLifecycle === 'loading_data' ||
+                backtestLifecycle === 'blocked' ||
+                backtestLifecycle === 'failed') && (
+                <div className="absolute bottom-3 left-3 z-30 max-w-[calc(100%-160px)] bg-white/95 dark:bg-[#1E222D]/95 border border-[#E0E3EB] dark:border-[#2A2E39] shadow-sm rounded-md px-2.5 py-1.5 flex items-center gap-2 text-[11px] font-mono">
+                  <span
+                    className={
+                      backtestLifecycle === 'blocked' || backtestLifecycle === 'failed'
+                        ? 'text-[#F23645] font-semibold'
+                        : 'text-[#2962FF] font-semibold'
+                    }
+                  >
+                    {backtestLifecycle === 'blocked'
+                      ? 'Backtest Blocked:'
+                      : backtestLifecycle === 'failed'
+                        ? 'Backtest Failed:'
+                        : 'Auto Backtest:'}
+                  </span>
+                  <span className="text-[#131722] dark:text-[#D1D4DC] truncate max-w-[340px]">
+                    {backtestError || backtestStatusMessage || 'Updating…'}
+                  </span>
+                  {backtestLifecycle === 'failed' && onRetryBacktest && (
+                    <button
+                      type="button"
+                      onClick={onRetryBacktest}
+                      className="px-1.5 py-0.5 rounded bg-[#2962FF] hover:bg-[#1E53E5] text-white text-[10px] font-sans font-medium shrink-0"
+                    >
+                      Retry
+                    </button>
+                  )}
+                </div>
+              )
             )}
 
             {/* Quick Drawing Bar */}

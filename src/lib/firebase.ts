@@ -16,21 +16,46 @@ import {
   memoryLocalCache,
   persistentLocalCache,
   persistentMultipleTabManager,
+  setLogLevel,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+
+try {
+  setLogLevel('silent');
+} catch {
+  // Ignore if log level setting fails
+}
+
+if (typeof window !== 'undefined') {
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    const firstStr = typeof args[0] === 'string' ? args[0] : '';
+    if (
+      firstStr.includes('Disconnecting idle stream') ||
+      firstStr.includes('Timed out waiting for new targets') ||
+      (args[1] && typeof args[1] === 'string' && args[1].includes('Disconnecting idle stream'))
+    ) {
+      return;
+    }
+    origConsoleError.apply(console, args);
+  };
+}
 
 const app = initializeApp(firebaseConfig);
 
 function createResilientFirestore(): Firestore {
   try {
+    const hasIndexedDb = typeof window !== 'undefined' && Boolean(window.indexedDB);
     return initializeFirestore(
       app,
       {
         experimentalAutoDetectLongPolling: true,
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
+        localCache: hasIndexedDb
+          ? persistentLocalCache({
+              tabManager: persistentMultipleTabManager(),
+            })
+          : memoryLocalCache(),
       },
       firebaseConfig.firestoreDatabaseId,
     );

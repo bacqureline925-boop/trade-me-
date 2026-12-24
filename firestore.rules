@@ -31,11 +31,14 @@ service cloud.firestore {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
     }
 
+    // Firestore Rules does not support iterating arbitrary lists; enforce bounded size plus head & tail element type/size checks.
     function isStringList(arr, minLen, maxLen) {
       return arr is list
         && arr.size() >= minLen
         && arr.size() <= maxLen
-        && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 300));
+        && (arr.size() == 0
+          || (arr[0] is string && arr[0].size() <= 300
+            && arr[arr.size() - 1] is string && arr[arr.size() - 1].size() <= 300));
     }
 
     // Entity Validators (strict keys, types, sizes, owner integrity)
@@ -103,7 +106,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'title', 'sourceType', 'sourceRef',
-          'summary', 'concepts', 'indicators', 'rulesSummary', 'createdAt'
+          'summary', 'concepts', 'indicators', 'rulesSummary', 'createdAt',
+          'normalizedSourceKey', 'idempotencyKey', 'evidenceProfileJson',
+          'artifactRefId', 'evidenceCacheKey', 'storageState'
         ])
         && data.ownerId == request.auth.uid
         && isBoundedString(data.title, 1, 200)
@@ -113,6 +118,12 @@ service cloud.firestore {
         && isStringList(data.concepts, 0, 20)
         && isStringList(data.indicators, 0, 15)
         && isBoundedString(data.rulesSummary, 1, 4000)
+        && (!data.keys().hasAny(['normalizedSourceKey']) || isBoundedString(data.normalizedSourceKey, 0, 256))
+        && (!data.keys().hasAny(['idempotencyKey']) || isBoundedString(data.idempotencyKey, 0, 160))
+        && (!data.keys().hasAny(['evidenceProfileJson']) || isBoundedString(data.evidenceProfileJson, 0, 16000))
+        && (!data.keys().hasAny(['artifactRefId']) || data.artifactRefId == '' || isValidId(data.artifactRefId))
+        && (!data.keys().hasAny(['evidenceCacheKey']) || data.evidenceCacheKey == '' || isValidId(data.evidenceCacheKey))
+        && (!data.keys().hasAny(['storageState']) || data.storageState in ['COMPLETE', 'CHUNKED', 'PARTIAL'])
         && data.createdAt is timestamp;
     }
 
@@ -136,6 +147,39 @@ service cloud.firestore {
         && (p.riskPerTradePct is int || p.riskPerTradePct is float) && p.riskPerTradePct > 0 && p.riskPerTradePct <= 10;
     }
 
+    function isValidTraderMethodologyProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'displayName', 'slug', 'summary',
+          'terminologyGlossaryJson', 'sourceDocIds', 'strategyIds',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'displayName', 'slug', 'summary',
+          'terminologyGlossaryJson', 'sourceDocIds', 'strategyIds',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.displayName, 1, 120)
+        && isBoundedString(data.slug, 1, 64)
+        && isBoundedString(data.summary, 0, 1200)
+        && isBoundedString(data.terminologyGlossaryJson, 0, 24000)
+        && isStringList(data.sourceDocIds, 0, 100)
+        && isStringList(data.strategyIds, 0, 100)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTraderMethodologyProfileUpdate(data) {
+      return isValidTraderMethodologyProfile(data)
+        && data.ownerId == existing().ownerId
+        && data.slug == existing().slug
+        && data.createdAt == existing().createdAt
+        && data.diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'summary', 'terminologyGlossaryJson',
+          'sourceDocIds', 'strategyIds', 'updatedAt'
+        ]);
+    }
+
     function isValidTradingStrategy(data) {
       return data.keys().hasAll([
           'ownerId', 'docId', 'name', 'sourceLabel', 'methodology', 'timeframe',
@@ -145,24 +189,422 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'docId', 'name', 'sourceLabel', 'methodology', 'timeframe',
           'preferredSymbols', 'preferredSessions', 'engineType', 'params',
-          'entryRules', 'exitRules', 'description', 'isActive', 'createdAt', 'updatedAt'
+          'entryRules', 'exitRules', 'description', 'isActive', 'createdAt', 'updatedAt',
+          'traderId', 'traderName', 'sourceId', 'strategyVersion', 'latestApprovedVersion',
+          'approvalStatus', 'executionRestricted', 'schemaVersion', 'correctionCount',
+          'compilerSpecJson', 'visualSpecJson', 'pineScript',
+          'modelVariantId', 'modelVariantName', 'idempotencyKey',
+          'compilerSpecArtifactId', 'compilerSpecChunkCount', 'storageState'
         ])
         && data.ownerId == request.auth.uid
         && isBoundedString(data.docId, 0, 128)
+        && (data.docId == '' || isValidId(data.docId))
         && isBoundedString(data.name, 1, 160)
         && isBoundedString(data.sourceLabel, 1, 200)
-        && isBoundedString(data.methodology, 1, 300)
-        && data.timeframe in ['1m', '2m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '1d', '1w', '1M', '3M', '6M', '12M']
+        && isBoundedString(data.methodology, 0, 300)
+        && data.timeframe in ['1m', '2m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '1d', '1w', '1M', '3M', '6M', '12M', '4H', '1D', '1H', 'D', 'W', 'M']
         && isStringList(data.preferredSymbols, 0, 20)
         && isStringList(data.preferredSessions, 1, 3)
         && data.engineType in ['price_action', 'ema_crossover', 'rsi_reversion', 'macd_trend', 'bollinger_breakout', 'vwap_pullback', 'session_breakout']
         && isValidStrategyParams(data.params)
         && isStringList(data.entryRules, 1, 15)
         && isStringList(data.exitRules, 1, 15)
-        && isBoundedString(data.description, 1, 4000)
+        && isBoundedString(data.description, 0, 4000)
         && data.isActive is bool
+        && (!data.keys().hasAny(['traderId']) || data.traderId == '' || isValidId(data.traderId))
+        && (!data.keys().hasAny(['traderName']) || isBoundedString(data.traderName, 0, 120))
+        && (!data.keys().hasAny(['sourceId']) || data.sourceId == '' || isValidId(data.sourceId))
+        && (!data.keys().hasAny(['strategyVersion']) || (data.strategyVersion is int && data.strategyVersion >= 1 && data.strategyVersion <= 10000))
+        && (!data.keys().hasAny(['latestApprovedVersion']) || (data.latestApprovedVersion is int && data.latestApprovedVersion >= 0 && data.latestApprovedVersion <= 10000))
+        && (!data.keys().hasAny(['approvalStatus']) || data.approvalStatus in ['DRAFT_PENDING_APPROVAL', 'APPROVED', 'REVISION_REQUESTED'])
+        && (!data.keys().hasAny(['executionRestricted']) || data.executionRestricted is bool)
+        && (!data.keys().hasAny(['schemaVersion']) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10))
+        && (!data.keys().hasAny(['correctionCount']) || (data.correctionCount is int && data.correctionCount >= 0 && data.correctionCount <= 10000))
+        && (!data.keys().hasAny(['compilerSpecJson']) || isBoundedString(data.compilerSpecJson, 0, 180000))
+        && (!data.keys().hasAny(['visualSpecJson']) || isBoundedString(data.visualSpecJson, 0, 32000))
+        && (!data.keys().hasAny(['pineScript']) || isBoundedString(data.pineScript, 0, 120000))
+        && (!data.keys().hasAny(['modelVariantId']) || data.modelVariantId == '' || isValidId(data.modelVariantId))
+        && (!data.keys().hasAny(['modelVariantName']) || isBoundedString(data.modelVariantName, 0, 160))
+        && (!data.keys().hasAny(['idempotencyKey']) || isBoundedString(data.idempotencyKey, 0, 160))
+        && (!data.keys().hasAny(['compilerSpecArtifactId']) || data.compilerSpecArtifactId == '' || isValidId(data.compilerSpecArtifactId))
+        && (!data.keys().hasAny(['compilerSpecChunkCount']) || (data.compilerSpecChunkCount is int && data.compilerSpecChunkCount >= 0 && data.compilerSpecChunkCount <= 50))
+        && (!data.keys().hasAny(['storageState']) || data.storageState in ['COMPLETE', 'CHUNKED'])
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidStrategyVersion(data, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'traderId', 'sourceId', 'version',
+          'approvalStatus', 'executionRestricted', 'name', 'methodology',
+          'timeframe', 'engineType', 'params', 'entryRules', 'exitRules',
+          'description', 'compilerSpecJson', 'visualSpecJson', 'pineScript',
+          'validationSummary', 'changeNote', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'traderId', 'sourceId', 'version',
+          'approvalStatus', 'executionRestricted', 'name', 'methodology',
+          'timeframe', 'engineType', 'params', 'entryRules', 'exitRules',
+          'description', 'compilerSpecJson', 'visualSpecJson', 'pineScript',
+          'validationSummary', 'changeNote', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.strategyId == strategyId
+        && (data.traderId == '' || isValidId(data.traderId))
+        && (data.sourceId == '' || isValidId(data.sourceId))
+        && data.version is int && data.version >= 1 && data.version <= 10000
+        && data.approvalStatus in ['DRAFT_PENDING_APPROVAL', 'APPROVED', 'REVISION_REQUESTED']
+        && data.executionRestricted is bool
+        && isBoundedString(data.name, 1, 160)
+        && isBoundedString(data.methodology, 0, 300)
+        && data.timeframe in ['1m', '2m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '1d', '1w', '1M', '3M', '6M', '12M', '4H', '1D', '1H', 'D', 'W', 'M']
+        && data.engineType in ['price_action', 'ema_crossover', 'rsi_reversion', 'macd_trend', 'bollinger_breakout', 'vwap_pullback', 'session_breakout']
+        && isValidStrategyParams(data.params)
+        && isStringList(data.entryRules, 1, 15)
+        && isStringList(data.exitRules, 1, 15)
+        && isBoundedString(data.description, 0, 4000)
+        && isBoundedString(data.compilerSpecJson, 0, 180000)
+        && isBoundedString(data.visualSpecJson, 0, 32000)
+        && isBoundedString(data.pineScript, 0, 120000)
+        && isBoundedString(data.validationSummary, 0, 600)
+        && isBoundedString(data.changeNote, 1, 1000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStrategyCorrection(data, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'traderId', 'fromVersion',
+          'toVersion', 'note', 'category', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'traderId', 'fromVersion',
+          'toVersion', 'note', 'category', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.strategyId == strategyId
+        && (data.traderId == '' || isValidId(data.traderId))
+        && data.fromVersion is int && data.fromVersion >= 0 && data.fromVersion <= 10000
+        && data.toVersion is int && data.toVersion >= 1 && data.toVersion <= 10000
+        && isBoundedString(data.note, 1, 2000)
+        && data.category in ['user_revision', 'approval', 'pine_update', 'migration', 'validation']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStrategyValidation(data, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion',
+          'overallStatus', 'evidenceAccessLevel', 'symbol',
+          'timeframe', 'signalsTriggered', 'reportJson', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion',
+          'overallStatus', 'evidenceAccessLevel', 'symbol',
+          'timeframe', 'signalsTriggered', 'reportJson', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.strategyId == strategyId
+        && isValidId(data.traderId)
+        && data.strategyVersion is int && data.strategyVersion >= 1 && data.strategyVersion <= 10000
+        && data.overallStatus in ['VERIFIED', 'NEEDS_REFINEMENT', 'BLOCKED']
+        && isBoundedString(data.evidenceAccessLevel, 1, 60)
+        && isBoundedString(data.symbol, 0, 40)
+        && isBoundedString(data.timeframe, 0, 20)
+        && data.signalsTriggered is int && data.signalsTriggered >= 0 && data.signalsTriggered <= 100000
+        && isBoundedString(data.reportJson, 1, 40000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFingerprint(val) {
+      return val is string && val.size() >= 16 && val.size() <= 128 && val.matches('^[a-f0-9]+$');
+    }
+
+    function isValidStrategyAudit(data, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion', 'irVersion',
+          'specFingerprint', 'codeFingerprint', 'status', 'passed', 'findingCount',
+          'reportJson', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion', 'irVersion',
+          'specFingerprint', 'codeFingerprint', 'status', 'passed', 'findingCount',
+          'reportJson', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.strategyId == strategyId
+        && isValidId(data.traderId)
+        && data.strategyVersion is int && data.strategyVersion >= 1 && data.strategyVersion <= 10000
+        && isBoundedString(data.irVersion, 1, 32)
+        && isValidFingerprint(data.specFingerprint)
+        && isValidFingerprint(data.codeFingerprint)
+        && data.status in ['PASSED', 'FAILED', 'BLOCKED']
+        && data.passed is bool
+        && data.findingCount is int && data.findingCount >= 0 && data.findingCount <= 500
+        && isBoundedString(data.reportJson, 1, 60000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStrategyParity(data, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion', 'irVersion',
+          'specFingerprint', 'codeFingerprint', 'symbol', 'timeframe', 'status',
+          'passed', 'discrepancyCount', 'tradingViewVerified', 'reportJson', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion', 'irVersion',
+          'specFingerprint', 'codeFingerprint', 'symbol', 'timeframe', 'status',
+          'passed', 'discrepancyCount', 'tradingViewVerified', 'reportJson', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.strategyId == strategyId
+        && isValidId(data.traderId)
+        && data.strategyVersion is int && data.strategyVersion >= 1 && data.strategyVersion <= 10000
+        && isBoundedString(data.irVersion, 1, 32)
+        && isValidFingerprint(data.specFingerprint)
+        && isValidFingerprint(data.codeFingerprint)
+        && isBoundedString(data.symbol, 0, 40)
+        && isBoundedString(data.timeframe, 0, 20)
+        && data.status in ['PASSED', 'FAILED', 'BLOCKED']
+        && data.passed is bool
+        && data.discrepancyCount is int && data.discrepancyCount >= 0 && data.discrepancyCount <= 5000
+        && data.tradingViewVerified == false
+        && isBoundedString(data.reportJson, 1, 80000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTradingViewVerification(data, strategyId) {
+      return data.keys().hasAll([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion', 'irVersion',
+          'specFingerprint', 'codeFingerprint', 'datasetHash', 'symbol', 'timeframe',
+          'status', 'tradingViewVerified', 'verificationScope', 'csvRowsParsed',
+          'tvTradesPaired', 'canonicalTradeCount', 'matchedTrades', 'reportJson', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'strategyId', 'traderId', 'strategyVersion', 'irVersion',
+          'specFingerprint', 'codeFingerprint', 'datasetHash', 'symbol', 'timeframe',
+          'status', 'tradingViewVerified', 'verificationScope', 'csvRowsParsed',
+          'tvTradesPaired', 'canonicalTradeCount', 'matchedTrades', 'reportJson', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.strategyId == strategyId
+        && isValidId(data.traderId)
+        && data.strategyVersion is int && data.strategyVersion >= 1 && data.strategyVersion <= 10000
+        && isBoundedString(data.irVersion, 1, 32)
+        && isValidFingerprint(data.specFingerprint)
+        && isValidFingerprint(data.codeFingerprint)
+        && isValidFingerprint(data.datasetHash)
+        && isBoundedString(data.symbol, 0, 40)
+        && isBoundedString(data.timeframe, 0, 20)
+        && data.status in ['VERIFIED', 'FAILED', 'BLOCKED', 'INCOMPLETE']
+        && data.tradingViewVerified is bool
+        && data.verificationScope in ['EXTERNAL_TRADINGVIEW_CSV', 'INTERNAL_ONLY_NO_CSV']
+        && (!data.tradingViewVerified || (data.status == 'VERIFIED' && data.verificationScope == 'EXTERNAL_TRADINGVIEW_CSV'))
+        && data.csvRowsParsed is int && data.csvRowsParsed >= 0 && data.csvRowsParsed <= 20000
+        && data.tvTradesPaired is int && data.tvTradesPaired >= 0 && data.tvTradesPaired <= 5000
+        && data.canonicalTradeCount is int && data.canonicalTradeCount >= 0 && data.canonicalTradeCount <= 5000
+        && data.matchedTrades is int && data.matchedTrades >= 0 && data.matchedTrades <= 5000
+        && isBoundedString(data.reportJson, 1, 80000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWorkflowRun(data) {
+      return data.keys().hasAll([
+          'ownerId', 'idempotencyKey', 'intentTier', 'intentReason', 'status',
+          'currentStage', 'targetStartStage', 'completedStages', 'strategyId',
+          'strategyVersion', 'traderId', 'sourceId', 'symbol', 'timeframe',
+          'cancelRequested', 'totalDurationMs', 'totalTokensPrompt',
+          'totalTokensOutput', 'totalTokensThought', 'totalTokensCount',
+          'totalTokensEstimated', 'artifactFingerprintsJson',
+          'agentInvocationsJson', 'finalReply', 'failureReason',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'idempotencyKey', 'intentTier', 'intentReason', 'status',
+          'currentStage', 'targetStartStage', 'completedStages', 'strategyId',
+          'strategyVersion', 'traderId', 'sourceId', 'symbol', 'timeframe',
+          'cancelRequested', 'totalDurationMs', 'totalTokensPrompt',
+          'totalTokensOutput', 'totalTokensThought', 'totalTokensCount',
+          'totalTokensEstimated', 'artifactFingerprintsJson',
+          'agentInvocationsJson', 'finalReply', 'failureReason',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.idempotencyKey, 1, 160)
+        && data.intentTier in ['SIMPLE_CONVERSATIONAL', 'TRADER_METHODOLOGY_QA', 'TARGETED_REVISION', 'FULL_STRATEGY_PIPELINE']
+        && isBoundedString(data.intentReason, 0, 600)
+        && data.status in ['RUNNING', 'COMPLETED', 'BLOCKED', 'FAILED', 'CANCELLED']
+        && data.currentStage in ['00', '01', '02', '03', '04', '05', '06', '07', '08']
+        && data.targetStartStage in ['00', '01', '02', '03', '04', '05', '06', '07', '08']
+        && isStringList(data.completedStages, 0, 10)
+        && isBoundedString(data.strategyId, 0, 128)
+        && data.strategyVersion is int && data.strategyVersion >= 0 && data.strategyVersion <= 10000
+        && isBoundedString(data.traderId, 0, 128)
+        && isBoundedString(data.sourceId, 0, 128)
+        && isBoundedString(data.symbol, 1, 40)
+        && data.timeframe in ['1m', '2m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '1d', '1w', '1M', '3M', '6M', '12M']
+        && data.cancelRequested is bool
+        && data.totalDurationMs is int && data.totalDurationMs >= 0 && data.totalDurationMs <= 3600000
+        && data.totalTokensPrompt is int && data.totalTokensPrompt >= 0 && data.totalTokensPrompt <= 10000000
+        && data.totalTokensOutput is int && data.totalTokensOutput >= 0 && data.totalTokensOutput <= 10000000
+        && data.totalTokensThought is int && data.totalTokensThought >= 0 && data.totalTokensThought <= 10000000
+        && data.totalTokensCount is int && data.totalTokensCount >= 0 && data.totalTokensCount <= 20000000
+        && data.totalTokensEstimated is bool
+        && isBoundedString(data.artifactFingerprintsJson, 0, 4000)
+        && isBoundedString(data.agentInvocationsJson, 0, 120000)
+        && isBoundedString(data.finalReply, 0, 16000)
+        && isBoundedString(data.failureReason, 0, 2000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isStrategyOwner(strategyId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/strategies/$(strategyId))
+        && get(/databases/$(database)/documents/strategies/$(strategyId)).data.ownerId == request.auth.uid;
+    }
+
+    // Allows atomic transaction/batch creation of parent strategy + child immutable snapshot/artifact in the same commit
+    function isStrategyOwnerAfter(strategyId) {
+      return isSignedIn()
+        && existsAfter(/databases/$(database)/documents/strategies/$(strategyId))
+        && getAfter(/databases/$(database)/documents/strategies/$(strategyId)).data.ownerId == request.auth.uid;
+    }
+
+    function hasValidOwnedKnowledgeDocAfter(docId) {
+      return docId == ''
+        || (isValidId(docId)
+          && existsAfter(/databases/$(database)/documents/knowledgeDocs/$(docId))
+          && getAfter(/databases/$(database)/documents/knowledgeDocs/$(docId)).data.ownerId == request.auth.uid);
+    }
+
+    function isValidKnowledgeArtifact(data, expectedParentType, expectedParentId) {
+      return data.keys().hasAll([
+          'ownerId', 'parentType', 'parentId', 'artifactKind', 'chunkIndex',
+          'chunkCount', 'payloadHash', 'byteLength', 'payloadJson', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'parentType', 'parentId', 'artifactKind', 'chunkIndex',
+          'chunkCount', 'payloadHash', 'byteLength', 'payloadJson', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.parentType == expectedParentType
+        && (expectedParentId == '' ? isValidId(data.parentId) : data.parentId == expectedParentId)
+        && data.artifactKind in [
+          'compiler_spec_chunk',
+          'audiovisual_evidence',
+          'rule_preservation_ledger',
+          'semantic_completeness_report',
+          'source_evidence_cache'
+        ]
+        && data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 50
+        && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 50
+        && data.chunkIndex < data.chunkCount
+        && isValidFingerprint(data.payloadHash)
+        && data.byteLength is int && data.byteLength >= 0 && data.byteLength <= 250000
+        && isBoundedString(data.payloadJson, 1, 200000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidIngestionJob(data) {
+      return data.keys().hasAll([
+          'ownerId', 'idempotencyKey', 'normalizedSourceKey', 'sourceType', 'sourceRef',
+          'title', 'status', 'progressPct', 'currentStep', 'error', 'durationSeconds',
+          'plannedSegmentCount', 'completedSegmentIndicesJson', 'segmentCoveragePct',
+          'conflictCount', 'apiCalls', 'retries', 'cacheHits', 'totalTokens',
+          'videoTokens', 'artifactRefId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'idempotencyKey', 'normalizedSourceKey', 'sourceType', 'sourceRef',
+          'title', 'status', 'progressPct', 'currentStep', 'error', 'durationSeconds',
+          'plannedSegmentCount', 'completedSegmentIndicesJson', 'segmentCoveragePct',
+          'conflictCount', 'apiCalls', 'retries', 'cacheHits', 'totalTokens',
+          'videoTokens', 'artifactRefId', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.idempotencyKey, 1, 160)
+        && isBoundedString(data.normalizedSourceKey, 1, 256)
+        && data.sourceType in ['pdf', 'book', 'youtube', 'notes']
+        && isBoundedString(data.sourceRef, 1, 500)
+        && isBoundedString(data.title, 0, 200)
+        && data.status in ['queued', 'probing', 'segmenting', 'analyzing_segments', 'consolidating', 'sanitizing', 'completed', 'partial', 'cancelled', 'failed']
+        && data.progressPct is int && data.progressPct >= 0 && data.progressPct <= 100
+        && isBoundedString(data.currentStep, 0, 600)
+        && isBoundedString(data.error, 0, 2000)
+        && data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.plannedSegmentCount is int && data.plannedSegmentCount >= 0 && data.plannedSegmentCount <= 200
+        && isBoundedString(data.completedSegmentIndicesJson, 2, 2000)
+        && data.segmentCoveragePct is int && data.segmentCoveragePct >= 0 && data.segmentCoveragePct <= 100
+        && data.conflictCount is int && data.conflictCount >= 0 && data.conflictCount <= 500
+        && data.apiCalls is int && data.apiCalls >= 0 && data.apiCalls <= 10000
+        && data.retries is int && data.retries >= 0 && data.retries <= 10000
+        && data.cacheHits is int && data.cacheHits >= 0 && data.cacheHits <= 10000
+        && data.totalTokens is int && data.totalTokens >= 0 && data.totalTokens <= 50000000
+        && data.videoTokens is int && data.videoTokens >= 0 && data.videoTokens <= 50000000
+        && (data.artifactRefId == '' || isValidId(data.artifactRefId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isIngestionJobOwner(jobId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/ingestionJobs/$(jobId))
+        && get(/databases/$(database)/documents/ingestionJobs/$(jobId)).data.ownerId == request.auth.uid;
+    }
+
+    function isIngestionJobOwnerAfter(jobId) {
+      return isSignedIn()
+        && existsAfter(/databases/$(database)/documents/ingestionJobs/$(jobId))
+        && getAfter(/databases/$(database)/documents/ingestionJobs/$(jobId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidIngestionJobSegment(data, jobId) {
+      return data.keys().hasAll([
+          'ownerId', 'jobId', 'segmentIndex', 'startSec', 'endSec',
+          'label', 'payloadHash', 'payloadJson', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'jobId', 'segmentIndex', 'startSec', 'endSec',
+          'label', 'payloadHash', 'payloadJson', 'createdAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && data.jobId == jobId
+        && data.segmentIndex is int && data.segmentIndex >= 0 && data.segmentIndex < 200
+        && data.startSec is int && data.startSec >= 0 && data.startSec <= 86400
+        && data.endSec is int && data.endSec >= data.startSec && data.endSec <= 86400
+        && isBoundedString(data.label, 1, 200)
+        && isValidFingerprint(data.payloadHash)
+        && isBoundedString(data.payloadJson, 1, 200000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEvidenceCacheEntry(data) {
+      return data.keys().hasAll([
+          'ownerId', 'normalizedSourceKey', 'sourceType', 'sourceRef', 'payloadHash',
+          'artifactRefId', 'durationSeconds', 'segmentCount', 'expiresAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'normalizedSourceKey', 'sourceType', 'sourceRef', 'payloadHash',
+          'artifactRefId', 'durationSeconds', 'segmentCount', 'expiresAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId == request.auth.uid
+        && isBoundedString(data.normalizedSourceKey, 1, 256)
+        && data.sourceType in ['pdf', 'book', 'youtube', 'notes']
+        && isBoundedString(data.sourceRef, 1, 500)
+        && isValidFingerprint(data.payloadHash)
+        && isValidId(data.artifactRefId)
+        && data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+        && data.segmentCount is int && data.segmentCount >= 0 && data.segmentCount <= 200
+        && isBoundedString(data.expiresAtIso, 10, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonotonicStrategyUpdate(prevData, nextData) {
+      return (!prevData.keys().hasAny(['strategyVersion']) || (nextData.keys().hasAny(['strategyVersion']) && nextData.strategyVersion >= prevData.strategyVersion))
+        && (!prevData.keys().hasAny(['latestApprovedVersion']) || (nextData.keys().hasAny(['latestApprovedVersion']) && nextData.latestApprovedVersion >= prevData.latestApprovedVersion))
+        && (!prevData.keys().hasAny(['correctionCount']) || (nextData.keys().hasAny(['correctionCount']) && nextData.correctionCount >= prevData.correctionCount))
+        && (!prevData.keys().hasAny(['schemaVersion']) || (nextData.keys().hasAny(['schemaVersion']) && nextData.schemaVersion >= prevData.schemaVersion));
     }
 
     function isValidTradeRationale(r) {
@@ -217,18 +659,23 @@ service cloud.firestore {
           'sessionRespect', 'maxTradesPerDay', 'summary', 'tradesPreview', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'strategyId', 'strategyName', 'symbol', 'timeframe',
+          'ownerId', 'strategyId', 'strategyName', 'strategyVersion', 'symbol', 'timeframe',
           'initialCapital', 'finalEquity', 'totalReturnPct', 'winRate',
           'profitFactor', 'maxDrawdownPct', 'totalTrades', 'verdict',
-          'sessionRespect', 'maxTradesPerDay', 'summary', 'tradesPreview', 'createdAt'
+          'sessionRespect', 'maxTradesPerDay', 'summary', 'tradesPreview',
+          'datasetHash', 'executionFingerprint', 'status', 'failureCategory',
+          'riskPerTradePct', 'windowStart', 'windowEnd', 'barsEvaluated', 'dataSource',
+          'configUsedJson', 'htfDataStatusText', 'diagnosticsSummary',
+          'requestedWindowJson', 'timeframeHierarchyJson', 'createdAt'
         ])
         && data.ownerId == request.auth.uid
         && isBoundedString(data.strategyId, 1, 128)
         && isBoundedString(data.strategyName, 1, 160)
+        && (!data.keys().hasAny(['strategyVersion']) || (data.strategyVersion is int && data.strategyVersion >= 1 && data.strategyVersion <= 10000))
         && isBoundedString(data.symbol, 1, 40)
         && data.timeframe in ['1m', '2m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '1d', '1w', '1M', '3M', '6M', '12M']
         && (data.initialCapital is int || data.initialCapital is float) && data.initialCapital > 0
-        && (data.finalEquity is int || data.finalEquity >= 0)
+        && (data.finalEquity is int || data.finalEquity is float) && data.finalEquity >= 0
         && (data.totalReturnPct is int || data.totalReturnPct is float)
         && (data.winRate is int || data.winRate is float) && data.winRate >= 0 && data.winRate <= 100
         && (data.profitFactor is int || data.profitFactor is float) && data.profitFactor >= 0
@@ -240,6 +687,20 @@ service cloud.firestore {
         && isBoundedString(data.summary, 1, 2000)
         && data.tradesPreview is list && data.tradesPreview.size() <= 100
         && (data.tradesPreview.size() == 0 || data.tradesPreview[0] is map)
+        && (!data.keys().hasAny(['datasetHash']) || isBoundedString(data.datasetHash, 0, 80))
+        && (!data.keys().hasAny(['executionFingerprint']) || isBoundedString(data.executionFingerprint, 0, 80))
+        && (!data.keys().hasAny(['status']) || data.status in ['COMPLETED', 'BLOCKED', 'FAILED', 'INSUFFICIENT_DATA'])
+        && (!data.keys().hasAny(['failureCategory']) || data.failureCategory in ['NONE', 'BLOCKED_STRATEGY', 'INSUFFICIENT_DATA', 'HTF_UNAVAILABLE', 'EXECUTION_ERROR', 'ZERO_TRADES_VALID', 'MISSING_INFO'])
+        && (!data.keys().hasAny(['riskPerTradePct']) || ((data.riskPerTradePct is int || data.riskPerTradePct is float) && data.riskPerTradePct > 0 && data.riskPerTradePct <= 10))
+        && (!data.keys().hasAny(['windowStart']) || isBoundedString(data.windowStart, 0, 24))
+        && (!data.keys().hasAny(['windowEnd']) || isBoundedString(data.windowEnd, 0, 24))
+        && (!data.keys().hasAny(['barsEvaluated']) || (data.barsEvaluated is int && data.barsEvaluated >= 0 && data.barsEvaluated <= 100000))
+        && (!data.keys().hasAny(['dataSource']) || isBoundedString(data.dataSource, 0, 120))
+        && (!data.keys().hasAny(['configUsedJson']) || isBoundedString(data.configUsedJson, 0, 2400))
+        && (!data.keys().hasAny(['htfDataStatusText']) || isBoundedString(data.htfDataStatusText, 0, 400))
+        && (!data.keys().hasAny(['diagnosticsSummary']) || isBoundedString(data.diagnosticsSummary, 0, 800))
+        && (!data.keys().hasAny(['requestedWindowJson']) || isBoundedString(data.requestedWindowJson, 0, 800))
+        && (!data.keys().hasAny(['timeframeHierarchyJson']) || isBoundedString(data.timeframeHierarchyJson, 0, 400))
         && data.createdAt is timestamp;
     }
 
@@ -356,25 +817,132 @@ service cloud.firestore {
       allow delete: if isValidId(docId) && isSignedIn() && existing().ownerId == request.auth.uid;
     }
 
-    // Trading Strategies
+    // Isolated Studied Trader Methodology Profiles (strictly owner-scoped; legacy unowned documents are quarantined/denied)
+    match /traders/{traderId} {
+      allow get: if isValidId(traderId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(traderId) && isSignedIn()
+        && isValidTraderMethodologyProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(traderId) && isSignedIn()
+        && existing().ownerId == request.auth.uid
+        && isValidTraderMethodologyProfileUpdate(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(traderId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // Trading Strategies (Authoritative v2 + backward-compatible legacy v1; enforces owned knowledgeDoc when docId != '')
     match /strategies/{strategyId} {
       allow get: if isValidId(strategyId) && isSignedIn() && existing().ownerId == request.auth.uid;
       allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
       allow create: if isValidId(strategyId) && isSignedIn()
         && isValidTradingStrategy(incoming())
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && hasValidOwnedKnowledgeDocAfter(incoming().docId);
       allow update: if isValidId(strategyId) && isSignedIn()
         && isValidTradingStrategy(incoming())
         && existing().ownerId == request.auth.uid
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
-          || incoming().diff(existing()).affectedKeys().hasOnly(['params', 'timeframe', 'preferredSymbols', 'preferredSessions', 'entryRules', 'exitRules', 'description', 'isActive', 'updatedAt'])
-        );
+        && isValidMonotonicStrategyUpdate(existing(), incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'sourceLabel', 'methodology', 'isActive', 'params', 'timeframe',
+          'preferredSymbols', 'preferredSessions', 'entryRules', 'exitRules',
+          'description', 'engineType', 'traderId', 'traderName', 'sourceId',
+          'strategyVersion', 'latestApprovedVersion', 'approvalStatus',
+          'executionRestricted', 'schemaVersion', 'correctionCount',
+          'compilerSpecJson', 'visualSpecJson', 'pineScript',
+          'modelVariantId', 'modelVariantName', 'idempotencyKey',
+          'compilerSpecArtifactId', 'compilerSpecChunkCount', 'storageState', 'updatedAt'
+        ]);
       allow delete: if isValidId(strategyId) && isSignedIn() && existing().ownerId == request.auth.uid;
+
+      // Immutable Strategy Version Snapshots (supports atomic parent+v1 creation via isStrategyOwnerAfter)
+      match /versions/{versionId} {
+        allow get: if isValidId(strategyId) && isValidId(versionId) && isStrategyOwner(strategyId);
+        allow list: if isValidId(strategyId) && isStrategyOwner(strategyId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(strategyId) && isValidId(versionId)
+          && isStrategyOwnerAfter(strategyId)
+          && isValidStrategyVersion(incoming(), strategyId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Immutable Strategy Correction / Revision / Approval / Migration History
+      match /corrections/{correctionId} {
+        allow get: if isValidId(strategyId) && isValidId(correctionId) && isStrategyOwner(strategyId);
+        allow list: if isValidId(strategyId) && isStrategyOwner(strategyId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(strategyId) && isValidId(correctionId)
+          && isStrategyOwnerAfter(strategyId)
+          && isValidStrategyCorrection(incoming(), strategyId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Immutable Chunked Strategy Artifacts (overflow compilerSpec >180KB, audiovisual observations, ledgers)
+      match /artifacts/{artifactId} {
+        allow get: if isValidId(strategyId) && isValidId(artifactId) && isStrategyOwner(strategyId);
+        allow list: if isValidId(strategyId) && isStrategyOwner(strategyId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(strategyId) && isValidId(artifactId)
+          && isStrategyOwnerAfter(strategyId)
+          && isValidKnowledgeArtifact(incoming(), 'strategy', strategyId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Immutable Strategy Validation Gate History
+      match /validations/{validationId} {
+        allow get: if isValidId(strategyId) && isValidId(validationId) && isStrategyOwner(strategyId);
+        allow list: if isValidId(strategyId) && isStrategyOwner(strategyId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(strategyId) && isValidId(validationId)
+          && isStrategyOwner(strategyId)
+          && isValidStrategyValidation(incoming(), strategyId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Immutable Independent Pine Script v6 Code-to-Spec Audit History
+      match /audits/{auditId} {
+        allow get: if isValidId(strategyId) && isValidId(auditId) && isStrategyOwner(strategyId);
+        allow list: if isValidId(strategyId) && isStrategyOwner(strategyId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(strategyId) && isValidId(auditId)
+          && isStrategyOwner(strategyId)
+          && isValidStrategyAudit(incoming(), strategyId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Immutable 3-Way Deterministic Parity Test Reports
+      match /parityReports/{reportId} {
+        allow get: if isValidId(strategyId) && isValidId(reportId) && isStrategyOwner(strategyId);
+        allow list: if isValidId(strategyId) && isStrategyOwner(strategyId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(strategyId) && isValidId(reportId)
+          && isStrategyOwner(strategyId)
+          && isValidStrategyParity(incoming(), strategyId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      // Immutable External TradingView Strategy Tester CSV Verification History
+      match /tvVerifications/{verificationId} {
+        allow get: if isValidId(strategyId) && isValidId(verificationId) && isStrategyOwner(strategyId);
+        allow list: if isValidId(strategyId) && isStrategyOwner(strategyId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(strategyId) && isValidId(verificationId)
+          && isStrategyOwner(strategyId)
+          && isValidTradingViewVerification(incoming(), strategyId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
     }
 
     // Trade Ledger (with terminal state lock once CLOSED)
@@ -474,6 +1042,102 @@ service cloud.firestore {
         && incoming().status in ['APPROVED', 'DISMISSED']
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
       allow delete: if isValidId(proposalId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // Phase 2C Multi-Agent Orchestration Runs (Terminal Lock once non-RUNNING)
+    match /workflowRuns/{runId} {
+      allow get: if isValidId(runId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(runId) && isSignedIn()
+        && isValidWorkflowRun(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(runId) && isSignedIn()
+        && isValidWorkflowRun(incoming())
+        && existing().ownerId == request.auth.uid
+        && existing().status == 'RUNNING'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().intentTier == existing().intentTier
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'currentStage', 'completedStages', 'strategyId', 'strategyVersion',
+          'traderId', 'sourceId', 'cancelRequested', 'totalDurationMs',
+          'totalTokensPrompt', 'totalTokensOutput', 'totalTokensThought',
+          'totalTokensCount', 'totalTokensEstimated', 'artifactFingerprintsJson',
+          'agentInvocationsJson', 'finalReply', 'failureReason', 'updatedAt'
+        ]);
+      allow delete: if isValidId(runId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // Phase 3A.2: Owner-scoped immutable chunked knowledge/evidence artifacts
+    match /knowledgeArtifacts/{artifactId} {
+      allow get: if isValidId(artifactId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(artifactId) && isSignedIn()
+        && isValidKnowledgeArtifact(incoming(), incoming().parentType, '')
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(artifactId) && isSignedIn() && existing().ownerId == request.auth.uid;
+    }
+
+    // Phase 3A.2: Owner-scoped durable cloud mirror of segmented async ingestion jobs
+    match /ingestionJobs/{jobId} {
+      allow get: if isValidId(jobId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(jobId) && isSignedIn()
+        && isValidIngestionJob(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(jobId) && isSignedIn()
+        && isValidIngestionJob(incoming())
+        && existing().ownerId == request.auth.uid
+        && existing().status != 'completed'
+        && incoming().ownerId == existing().ownerId
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().normalizedSourceKey == existing().normalizedSourceKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'status', 'progressPct', 'currentStep', 'error', 'durationSeconds',
+          'plannedSegmentCount', 'completedSegmentIndicesJson', 'segmentCoveragePct',
+          'conflictCount', 'apiCalls', 'retries', 'cacheHits', 'totalTokens',
+          'videoTokens', 'artifactRefId', 'updatedAt'
+        ]);
+      allow delete: if isValidId(jobId) && isSignedIn() && existing().ownerId == request.auth.uid;
+
+      match /segments/{segmentId} {
+        allow get: if isValidId(jobId) && isValidId(segmentId) && isIngestionJobOwner(jobId);
+        allow list: if isValidId(jobId) && isIngestionJobOwner(jobId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isValidId(jobId) && isValidId(segmentId)
+          && isIngestionJobOwnerAfter(jobId)
+          && isValidIngestionJobSegment(incoming(), jobId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    // Phase 3A.2: Owner-scoped validated source evidence cache index
+    match /evidenceCache/{cacheKey} {
+      allow get: if isValidId(cacheKey) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isValidId(cacheKey) && isSignedIn()
+        && isValidEvidenceCacheEntry(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(cacheKey) && isSignedIn()
+        && isValidEvidenceCacheEntry(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().normalizedSourceKey == existing().normalizedSourceKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'payloadHash', 'artifactRefId', 'durationSeconds', 'segmentCount', 'expiresAtIso', 'updatedAt'
+        ]);
+      allow delete: if isValidId(cacheKey) && isSignedIn() && existing().ownerId == request.auth.uid;
     }
   }
 }

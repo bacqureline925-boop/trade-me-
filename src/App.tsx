@@ -63,6 +63,7 @@ import {
 } from './lib/firebase';
 import { uploadFileInChunks } from './lib/chunkedUpload';
 import { evaluateCausalReplaySignal } from './lib/liveReplayEngine';
+import { resolveTraderTimeframeHierarchy } from './lib/marketStructureEngine';
 import {
   DEFAULT_APPEARANCE,
   DEFAULT_BEHAVIOR_PROFILE,
@@ -70,6 +71,7 @@ import {
   DEFAULT_TRADING_SETTINGS,
   DEFAULT_WATCHLISTS,
   INITIAL_STRATEGIES,
+  approveStrategyVersionInFirestore,
   closeTradeInFirestore,
   createBehaviorProposalToFirestore,
   createTradeInFirestore,
@@ -78,24 +80,63 @@ import {
   deleteStrategyFromFirestore,
   deleteWatchlistFromFirestore,
   ensureUserProfileAndSettings,
+  fetchStrategyHistory,
+  loadEvidenceCacheWithArtifactFromFirestore,
+  loadIngestionJobWithSegmentsFromFirestore,
+  loadIngestionJobsFromFirestore,
+  migrateLegacyStrategyToV2,
+  persistExtractedKnowledgeAtomically,
+  recordStrategyAuditInFirestore,
+  recordStrategyParityInFirestore,
+  recordStrategyRevisionInFirestore,
+  recordStrategyValidationInFirestore,
+  recordTradingViewVerificationInFirestore,
   resolveBehaviorProposalInFirestore,
   saveAlertToFirestore,
   saveBacktestToFirestore,
   saveBehaviorProfileToFirestore,
   saveChatMessageToFirestore,
-  saveKnowledgeDocToFirestore,
+  saveEvidenceArtifactAndCacheToFirestore,
   saveStrategyToFirestore,
   saveUserTradingSettings,
   saveWatchlistToFirestore,
+  saveWorkflowRunToFirestore,
   subscribeUserCollections,
+  syncIngestionJobSegmentToFirestore,
+  syncIngestionJobToFirestore,
   updateAlertStatusInFirestore,
   updateStrategyParamsInFirestore,
+  updateStrategyPineInFirestore,
 } from './lib/firestoreStore';
+import {
+  buildPendingExtractionPayload,
+  clearPendingPersistenceDraft,
+  loadPendingPersistenceDraft,
+} from './lib/atomicPersistence';
+import {
+  computeExecutionRestricted,
+  computeHexFingerprint,
+  inferTraderNameFromStrategy,
+  makeDeterministicTraderId,
+  mergeLocalCacheAsFallbackOnly,
+  needsLegacyMigration,
+  normalizeSourceKey,
+} from './lib/strategyPersistence';
+import {
+  computeBacktestExecutionFingerprint,
+  computeIsomorphicDatasetIdentity,
+  doesBacktestOverlayMatchPane,
+  resolveAccountCapital,
+  resolveUnifiedBacktestConfig,
+  validateBacktestEligibility,
+} from './lib/backtestConfig';
 import {
   ALL_TIMEFRAMES,
   TIMEFRAME_GROUPS,
   TIMEFRAME_SHORT_LABELS,
   TIMEFRAME_TO_UDF_RESOLUTION,
+  type AgentStageNumber,
+  type BacktestLifecycleState,
   type BacktestResult,
   type BehaviorProposal,
   type ChartAppearanceConfig,
@@ -109,24 +150,31 @@ import {
   type DrawingToolType,
   type IndicatorOverlayData,
   type IpLocationInfo,
+  type PendingExtractionPersistencePayload,
+  type PersistedIngestionJobRecord,
   type KnowledgeDocument,
   type MarketAnalysisReport,
   type OHLCVBar,
+  type PineCodeAuditReport,
   type PriceAlert,
   type ReplaySessionSummary,
   type ReplayTrade,
   type SessionStatusSnapshot,
+  type StrategyParityReport,
+  type ExternalTradingViewVerificationReport,
   type StrategyValidationReport,
   type StrategyVisualSpec,
   type Timeframe,
   type TradeRecord,
   type TraderBehaviorProfile,
   type TraderBehaviorReport,
+  type TraderMethodologyProfile,
   type TraderProfile,
   type TradingSessionId,
   type TradingSettings,
   type TradingStrategy,
   type TradingViewSymbolMeta,
+  type WorkflowRun,
 } from './types/trading';
 
 type WorkspaceTab = 'workspace' | 'knowledge' | 'backtester' | 'coach' | 'ledger' | 'settings';
@@ -221,14 +269,7 @@ function writeStrategyPineMeta(keys: string[], entry: StrategyPineCacheEntry): v
 function hydrateStrategyPineMeta(s: TradingStrategy): TradingStrategy {
   const cache = readStrategyPineCache();
   const cached = cache[s.id] ?? cache[`name:${s.name}`];
-  if (!cached) return s;
-  return {
-    ...s,
-    pineScript: s.pineScript || cached.pineScript,
-    visualSpec: s.visualSpec || cached.visualSpec,
-    engineType: cached.engineType || s.engineType,
-    compilerSpec: s.compilerSpec || cached.compilerSpec,
-  };
+  return mergeLocalCacheAsFallbackOnly(s, cached);
 }
 
 function readFavoriteTimeframes(uidKey: string): Timeframe[] {
@@ -438,13 +479,41 @@ export default function App() {
   const headerRef = useRef<HTMLElement | null>(null);
   const headerPopoverRef = useRef<HTMLDivElement | null>(null);
   const deletedWatchlistIdsRef = useRef<Set<string>>(new Set());
+  const migratedStrategyIdsRef = useRef<Set<string>>(new Set());
   const refetchingHistoryKeysRef = useRef<Map<string, number>>(new Map());
   const workspaceHydratedUidRef = useRef<string | null>(null);
+  const prevAuthUidRef = useRef<string | null>(null);
 
   // Auth & Firestore Readiness
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [persistenceWarning, setPersistenceWarning] = useState<PendingExtractionPersistencePayload | null>(null);
+  const [retryingPersistence, setRetryingPersistence] = useState(false);
+  const [, setCloudIngestionJobs] = useState<PersistedIngestionJobRecord[]>([]);
+
+  const handleRetryPersistence = async () => {
+    if (!persistenceWarning || !user?.uid || retryingPersistence) return;
+    setRetryingPersistence(true);
+    try {
+      const saved = await persistExtractedKnowledgeAtomically(user.uid, persistenceWarning, {
+        persistKnowledgeDoc: Boolean(persistenceWarning.docId),
+        changeNote: `Extracted and persisted from ${persistenceWarning.docData.title}`,
+      });
+      migratedStrategyIdsRef.current.add(saved.strategyId);
+      setActiveStrategyId(saved.strategyId);
+      setPersistenceWarning(null);
+      clearPendingPersistenceDraft(user.uid);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setPersistenceWarning((prev) =>
+        prev ? { ...prev, lastError: msg, attemptCount: (prev.attemptCount || 0) + 1 } : prev,
+      );
+      console.error('Retry persistence failed:', err);
+    } finally {
+      setRetryingPersistence(false);
+    }
+  };
 
   // Market & Supercharts State (hydrated from saved workspace prefs immediately to prevent refresh reset)
   const initialWorkspacePrefs = useMemo(() => readWorkspacePrefs('guest'), []);
@@ -640,11 +709,27 @@ export default function App() {
   const [regionPresets, setRegionPresets] = useState<RegionPreset[]>([]);
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([]);
   const [strategies, setStrategies] = useState<TradingStrategy[]>(INITIAL_STRATEGIES);
+  const [traders, setTraders] = useState<TraderMethodologyProfile[]>([]);
   const [activeStrategyId, setActiveStrategyId] = useState<string>('');
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [latestBacktest, setLatestBacktest] = useState<BacktestResult | null>(null);
   const [overlayBacktestOnChart, setOverlayBacktestOnChart] = useState(false);
+  const [backtestLifecycle, setBacktestLifecycle] = useState<BacktestLifecycleState>('idle');
+  const [backtestStatusMessage, setBacktestStatusMessage] = useState<string | null>(null);
+  const [backtestError, setBacktestError] = useState<string | null>(null);
+  const [backtestRetryNonce, setBacktestRetryNonce] = useState(0);
+  const completedBacktestCacheRef = useRef<Map<string, BacktestResult>>(new Map());
+  const inFlightBacktestFpRef = useRef<string>('');
+  const htfInFlightKeysRef = useRef<Set<string>>(new Set());
+  const htfRetryCountRef = useRef<Map<string, number>>(new Map());
+  const barsByKeyRef = useRef<Record<string, OHLCVBar[]>>({});
+  barsByKeyRef.current = barsByKey;
+  const defaultUnifiedCapital = useMemo(
+    () => resolveAccountCapital(traderProfile).initialCapital,
+    [traderProfile],
+  );
+  const defaultRiskPerTradePct = settings.riskPerTradePct || traderProfile.riskPerTradePct || 1;
   const [watchlists, setWatchlists] = useState<CustomWatchlist[]>(DEFAULT_WATCHLISTS);
   const [activeWatchlistId, setActiveWatchlistId] = useState<string>(DEFAULT_WATCHLISTS[0].id);
   const [alerts, setAlerts] = useState<PriceAlert[]>([]);
@@ -655,6 +740,7 @@ export default function App() {
   );
   const [behaviorReport, setBehaviorReport] = useState<TraderBehaviorReport | null>(null);
   const [proposals, setProposals] = useState<BehaviorProposal[]>([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [analyzingBehavior, setAnalyzingBehavior] = useState(false);
 
   const activeBars = useMemo(
@@ -1072,11 +1158,29 @@ export default function App() {
       setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
     });
     const unsub = onAuthStateChanged(auth, async (u) => {
+      const nextUid = u?.uid ?? null;
+      const switchedAccount = prevAuthUidRef.current !== null && prevAuthUidRef.current !== nextUid;
+      prevAuthUidRef.current = nextUid;
       setUser(u);
       setAuthReady(true);
+
+      if (!u || switchedAccount) {
+        setPersistenceWarning(null);
+        setDocuments([]);
+        setStrategies(INITIAL_STRATEGIES);
+        setTraders([]);
+        setActiveStrategyId('');
+        setCloudIngestionJobs([]);
+      }
+
       if (u) {
         setAuthError(null);
         deletedWatchlistIdsRef.current = new Set(readDeletedWatchlistIds(u.uid));
+        const pendingDraft = loadPendingPersistenceDraft(u.uid);
+        setPersistenceWarning(pendingDraft || null);
+        loadIngestionJobsFromFirestore(u.uid)
+          .then((jobs) => setCloudIngestionJobs(jobs))
+          .catch(() => {});
         try {
           const loadedSettings = await ensureUserProfileAndSettings(u);
           const localMarkets = readSavedAllowedMarkets(u.uid);
@@ -1123,6 +1227,7 @@ export default function App() {
         });
       },
       onDocs: (docs) => setDocuments(docs),
+      onTraders: (list) => setTraders(list),
       onStrategies: (userStrats) => {
         const normalized = userStrats.map((s) =>
           hydrateStrategyPineMeta(normalizeStrategyEngine(s)),
@@ -1159,9 +1264,43 @@ export default function App() {
       onAlerts: (a) => setAlerts(a),
       onBehaviorProfile: (p) => setBehaviorProfile(p),
       onProposals: (props) => setProposals(props),
+      onWorkflowRuns: (runs) => setWorkflowRuns(runs),
+      onLatestBacktest: (bt) => {
+        if (bt) setLatestBacktest((prev) => prev || bt);
+      },
     });
     return unsub;
   }, [authReady, user?.uid]);
+
+  // Idempotent legacy v1 -> v2 Firestore strategy migration (sequential, single-attempt per session per doc)
+  useEffect(() => {
+    if (!authReady || !user?.uid || strategies.length === 0) return;
+    const uid = user.uid;
+    const pending = strategies.filter(
+      (s) => s.ownerId === uid && needsLegacyMigration(s) && !migratedStrategyIdsRef.current.has(s.id),
+    );
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    const cache = readStrategyPineCache();
+    (async () => {
+      for (const strat of pending) {
+        if (cancelled) break;
+        if (migratedStrategyIdsRef.current.has(strat.id)) continue;
+        migratedStrategyIdsRef.current.add(strat.id);
+        const cached = cache[strat.id] ?? cache[`name:${strat.name}`];
+        try {
+          await migrateLegacyStrategyToV2(uid, strat, cached);
+        } catch (err) {
+          console.warn('[Migration] Failed to migrate strategy to v2:', strat.id, err);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.uid, strategies]);
 
   // Fetch TradingView UDF Symbol Directory
   useEffect(() => {
@@ -1365,6 +1504,49 @@ export default function App() {
     }
   }, [activeStrategyId, activeStrategy, syncStrategyIndicatorsToChart]);
 
+  // Prefetch trader-specific HTF bias & setup bars without spinning on barsByKey state changes
+  useEffect(() => {
+    if (!activeStrategy) return;
+    let cancelled = false;
+    const hierarchy = resolveTraderTimeframeHierarchy(activeStrategy, timeframe);
+    const needed = [hierarchy.biasTimeframe, hierarchy.setupTimeframe].filter(
+      (tf): tf is Timeframe => Boolean(tf && tf !== timeframe),
+    );
+    const uniqueTfs = Array.from(new Set(needed));
+    for (const tf of uniqueTfs) {
+      const cacheKey = `${activeSymbol}:${tf}`;
+      if (barsByKeyRef.current[cacheKey]?.length) continue;
+      if (htfInFlightKeysRef.current.has(cacheKey)) continue;
+      const attempts = htfRetryCountRef.current.get(cacheKey) || 0;
+      if (attempts >= 2) continue;
+      const resStr = TIMEFRAME_TO_UDF_RESOLUTION[tf];
+      if (!resStr) continue;
+      htfInFlightKeysRef.current.add(cacheKey);
+      fetch(`/api/datafeed/history?symbol=${encodeURIComponent(activeSymbol)}&resolution=${resStr}`)
+        .then(async (r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then((json) => {
+          if (!cancelled && json.s === 'ok' && Array.isArray(json.bars) && json.bars.length > 0) {
+            htfRetryCountRef.current.delete(cacheKey);
+            setBarsByKey((prev) => (prev[cacheKey]?.length ? prev : { ...prev, [cacheKey]: json.bars }));
+          } else {
+            htfRetryCountRef.current.set(cacheKey, attempts + 1);
+          }
+        })
+        .catch(() => {
+          htfRetryCountRef.current.set(cacheKey, attempts + 1);
+        })
+        .finally(() => {
+          htfInFlightKeysRef.current.delete(cacheKey);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStrategy, activeSymbol, timeframe]);
+
   // Load OHLCV history for visible panes + active 2M analysis
   const visiblePanesCount = layoutMode === '1x1' ? 1 : layoutMode === '2x1' ? 2 : 4;
   const visiblePaneSpecs = panes.slice(0, visiblePanesCount);
@@ -1394,18 +1576,30 @@ export default function App() {
         );
 
         // Prefetch Daily (1d) bars for active intraday symbols so HTF Supply/Demand zones persist across timeframe shifts
+        const dailyKey = `${activeSymbol}:1d`;
+        const dailyAttempts = htfRetryCountRef.current.get(dailyKey) || 0;
         if (
           !['1d', '1w', '1M', '3M', '6M', '12M'].includes(timeframe) &&
-          !(barsByKey[`${activeSymbol}:1d`]?.length)
+          !(barsByKeyRef.current[dailyKey]?.length) &&
+          !htfInFlightKeysRef.current.has(dailyKey) &&
+          dailyAttempts < 2
         ) {
+          htfInFlightKeysRef.current.add(dailyKey);
           fetch(`/api/datafeed/history?symbol=${encodeURIComponent(activeSymbol)}&resolution=1D`)
             .then((r) => r.json())
             .then((htfJson) => {
-              if (!cancelled && htfJson.s === 'ok' && Array.isArray(htfJson.bars)) {
-                setBarsByKey((prev) => ({ ...prev, [`${activeSymbol}:1d`]: htfJson.bars }));
+              if (!cancelled && htfJson.s === 'ok' && Array.isArray(htfJson.bars) && htfJson.bars.length > 0) {
+                setBarsByKey((prev) => ({ ...prev, [dailyKey]: htfJson.bars }));
+              } else {
+                htfRetryCountRef.current.set(dailyKey, dailyAttempts + 1);
               }
             })
-            .catch(() => {});
+            .catch(() => {
+              htfRetryCountRef.current.set(dailyKey, dailyAttempts + 1);
+            })
+            .finally(() => {
+              htfInFlightKeysRef.current.delete(dailyKey);
+            });
         }
 
         const analysisRes = await fetch(
@@ -2577,6 +2771,17 @@ export default function App() {
     await runBehaviorAnalysis(true);
   };
 
+  const recordWorkflowRun = useCallback(
+    (run?: WorkflowRun) => {
+      if (!run) return;
+      setWorkflowRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)].slice(0, 30));
+      if (user?.uid) {
+        saveWorkflowRunToFirestore(user.uid, run).catch(() => {});
+      }
+    },
+    [user?.uid],
+  );
+
   const handleAnalyzeKnowledgeSource = async (
     payload: {
       sourceType: 'pdf' | 'book' | 'youtube' | 'notes';
@@ -2593,53 +2798,210 @@ export default function App() {
     onProgress?: (step: string) => void,
   ) => {
     const { file, ...restPayload } = payload;
-    let requestBody: Record<string, unknown> = { ...restPayload };
-
-    if (file) {
-      const uploaded = await uploadFileInChunks(file, onProgress);
-      requestBody = {
-        ...restPayload,
-        uploadId: uploaded.uploadId,
-        fileName: uploaded.fileName,
-        fileMimeType: uploaded.mimeType,
-        fileSizeBytes: uploaded.sizeBytes,
-      };
-    }
+    let kbIdempotencyKey = `kb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const normalizedKey = normalizeSourceKey(payload.sourceType, payload.sourceRef);
+    const inlineTextHash = payload.textContent ? computeHexFingerprint(payload.textContent) : undefined;
 
     let data: any = null;
-    if (onProgress) {
-      const res = await fetch('/api/knowledge/analyze/stream', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-      });
-      if (!res.ok || !res.body) throw new Error('Knowledge extraction stream failed.');
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          const evt = JSON.parse(line);
-          if (evt.type === 'progress' && evt.step) onProgress(evt.step);
-          else if (evt.type === 'error') throw new Error(evt.error || 'Knowledge extraction failed.');
-          else if (evt.type === 'result') data = evt.data;
+    if (user?.uid && !file) {
+      try {
+        const cached = await loadEvidenceCacheWithArtifactFromFirestore<{
+          document?: unknown;
+          strategy?: unknown;
+          workflowRun?: unknown;
+          _sourceTextHash?: string;
+        }>(user.uid, payload.sourceType, payload.sourceRef);
+        const textMatches =
+          !inlineTextHash ||
+          cached?.payload?._sourceTextHash === inlineTextHash;
+        if (cached?.payload?.document && cached?.payload?.strategy && textMatches) {
+          onProgress?.('Loaded validated evidence & strategy directly from Firestore cloud cache…');
+          data = cached.payload;
+        }
+      } catch {
+        // Proceed with live ingestion on cache read failure
+      }
+    }
+
+    if (!data) {
+      let requestBody: Record<string, unknown> = {
+        ...restPayload,
+        ownerId: user?.uid || 'guest',
+        symbol: activeSymbol,
+        traders,
+        settings,
+        idempotencyKey: kbIdempotencyKey,
+      };
+
+      if (user?.uid) {
+        try {
+          const cloudJobs = await loadIngestionJobsFromFirestore(user.uid, 30);
+          setCloudIngestionJobs(cloudJobs);
+          const resumableMatch = cloudJobs.find(
+            (j) =>
+              j.normalizedSourceKey === normalizedKey &&
+              ['partial', 'cancelled', 'failed', 'analyzing_segments', 'segmenting', 'probing', 'queued'].includes(
+                j.status,
+              ),
+          );
+          if (resumableMatch) {
+            const hydrated = await loadIngestionJobWithSegmentsFromFirestore(user.uid, resumableMatch.id);
+            if (
+              hydrated &&
+              (hydrated.completedSegments.length > 0 ||
+                hydrated.overview ||
+                (hydrated.plannedWindows?.length ?? 0) > 0)
+            ) {
+              kbIdempotencyKey = hydrated.job.idempotencyKey || kbIdempotencyKey;
+              requestBody = {
+                ...requestBody,
+                idempotencyKey: kbIdempotencyKey,
+                jobId: hydrated.job.id,
+                cloudCheckpoints: {
+                  overview: hydrated.overview,
+                  plannedWindows: hydrated.plannedWindows,
+                  completedSegments: hydrated.completedSegments,
+                },
+              };
+              onProgress?.(
+                `Resuming from Firestore cloud checkpoint (${hydrated.completedSegments.length}/${hydrated.job.plannedSegmentCount || '?'} segments saved)…`,
+              );
+            }
+          }
+        } catch {
+          // Proceed normally if cloud checkpoint lookup fails
         }
       }
-      if (!data) throw new Error('No strategy result returned.');
-    } else {
-      const res = await fetch('/api/knowledge/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestBody),
-      });
-      data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Knowledge extraction failed.');
+
+      if (file) {
+        const uploaded = await uploadFileInChunks(file, onProgress);
+        requestBody = {
+          ...requestBody,
+          uploadId: uploaded.uploadId,
+          fileName: uploaded.fileName,
+          fileMimeType: uploaded.mimeType,
+          fileSizeBytes: uploaded.sizeBytes,
+        };
+      }
+
+      let idTokenHeader: Record<string, string> = {};
+      if (user) {
+        try {
+          const tok = await user.getIdToken();
+          if (tok) idTokenHeader = { Authorization: `Bearer ${tok}` };
+        } catch {
+          // Proceed cleanly without header if token refresh temporarily fails
+        }
+      }
+
+      if (onProgress || user?.uid) {
+        const res = await fetch('/api/knowledge/analyze/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...idTokenHeader },
+          body: JSON.stringify(requestBody),
+        });
+        if (!res.ok || !res.body) {
+          let errText = 'Knowledge extraction stream failed.';
+          try {
+            const errJson = await res.json();
+            if (errJson?.error) errText = String(errJson.error);
+          } catch {
+            // ignore non-JSON body
+          }
+          throw new Error(errText);
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+        let cloudSyncChain: Promise<void> = Promise.resolve();
+        let lastSyncedStatus = '';
+        let lastSyncedAt = 0;
+        let lastSyncedCompletedCount = -1;
+        let hasSyncedJobDoc = false;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split('\n');
+          buf = lines.pop() ?? '';
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const evt = JSON.parse(line);
+            if (evt.type === 'progress' && evt.step) {
+              onProgress?.(evt.step);
+            } else if (evt.type === 'job_checkpoint' && evt.job && user?.uid) {
+              const jobUid = user.uid;
+              const jobPayload = evt.job;
+              const isTerminal = ['completed', 'partial', 'cancelled', 'failed'].includes(String(jobPayload.status));
+              const completedCount = Array.isArray(jobPayload.checkpoints?.completedSegmentIndices)
+                ? jobPayload.checkpoints.completedSegmentIndices.length
+                : 0;
+              const now = Date.now();
+              if (
+                !hasSyncedJobDoc ||
+                isTerminal ||
+                lastSyncedStatus !== jobPayload.status ||
+                completedCount > lastSyncedCompletedCount ||
+                now - lastSyncedAt > 2500
+              ) {
+                hasSyncedJobDoc = true;
+                lastSyncedStatus = String(jobPayload.status || '');
+                lastSyncedCompletedCount = completedCount;
+                lastSyncedAt = now;
+                cloudSyncChain = cloudSyncChain.then(() =>
+                  syncIngestionJobToFirestore(jobUid, jobPayload)
+                    .then(() => undefined)
+                    .catch(() => undefined),
+                );
+              }
+            } else if (evt.type === 'segment_checkpoint' && evt.jobId && evt.segment && user?.uid) {
+              const jobUid = user.uid;
+              const segJobId = String(evt.jobId);
+              const segData = evt.segment;
+              cloudSyncChain = cloudSyncChain.then(() =>
+                syncIngestionJobSegmentToFirestore(jobUid, segJobId, segData)
+                  .then(() => undefined)
+                  .catch(() => undefined),
+              );
+            } else if (evt.type === 'evidence_cache' && evt.cache && user?.uid) {
+              const cacheUid = user.uid;
+              const cachePayload = {
+                ...evt.cache,
+                payload:
+                  inlineTextHash && evt.cache.payload && typeof evt.cache.payload === 'object'
+                    ? { ...evt.cache.payload, _sourceTextHash: inlineTextHash }
+                    : evt.cache.payload,
+              };
+              cloudSyncChain = cloudSyncChain.then(() =>
+                saveEvidenceArtifactAndCacheToFirestore(cacheUid, cachePayload)
+                  .then(() => undefined)
+                  .catch(() => undefined),
+              );
+            } else if (evt.type === 'error') {
+              await cloudSyncChain;
+              throw new Error(evt.error || 'Knowledge extraction failed.');
+            } else if (evt.type === 'result') {
+              data = evt.data;
+            }
+          }
+        }
+        await cloudSyncChain;
+        if (user?.uid) {
+          loadIngestionJobsFromFirestore(user.uid, 30)
+            .then((jobs) => setCloudIngestionJobs(jobs))
+            .catch(() => {});
+        }
+        if (!data) throw new Error('No strategy result returned.');
+      } else {
+        const res = await fetch('/api/knowledge/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...idTokenHeader },
+          body: JSON.stringify(requestBody),
+        });
+        data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Knowledge extraction failed.');
+      }
     }
 
     // Keep sourceType strictly in Firestore's allowed enum ['pdf', 'book', 'youtube', 'notes']
@@ -2651,20 +3013,37 @@ export default function App() {
       concepts: data.document.concepts,
       indicators: data.document.indicators,
       rulesSummary: data.document.rulesSummary,
+      evidenceProfile: data.strategy.compilerSpec?.evidence_profile
+        ? {
+            ingestionMechanism: data.strategy.compilerSpec.evidence_profile.ingestion_mechanism,
+            durationSeconds: data.strategy.compilerSpec.evidence_profile.duration_seconds,
+            segmentCount: data.strategy.compilerSpec.evidence_profile.segment_count,
+            segmentsCompleted: data.strategy.compilerSpec.evidence_profile.segments_completed,
+            segmentCoveragePct: data.strategy.compilerSpec.evidence_profile.segment_coverage_pct,
+            hasSpokenAudio: data.strategy.compilerSpec.evidence_profile.has_spoken_audio,
+            hasChartDemonstrations: data.strategy.compilerSpec.evidence_profile.has_chart_demonstrations,
+            totalTokens: data.strategy.compilerSpec.evidence_profile.total_tokens,
+            videoTokensUsed: data.strategy.compilerSpec.evidence_profile.video_tokens_used,
+            conflictCount: data.strategy.compilerSpec.evidence_profile.cross_segment_conflicts?.length ?? 0,
+          }
+        : undefined,
     };
 
-    let createdDocId = `doc-${Date.now()}`;
-    if (user?.uid) {
-      createdDocId = await saveKnowledgeDocToFirestore(user.uid, docBase);
-    } else {
-      setDocuments((prev) => [
-        { id: createdDocId, ...docBase, createdAt: new Date().toISOString() },
-        ...prev,
-      ]);
-    }
+    const inferredTraderName = inferTraderNameFromStrategy({
+      sourceLabel: docBase.title,
+      name: data.strategy.name,
+      methodology: data.strategy.methodology,
+    });
+    const pineMeta: StrategyPineCacheEntry = {
+      pineScript: typeof data.strategy.pineScript === 'string' ? data.strategy.pineScript : undefined,
+      visualSpec: data.strategy.visualSpec as StrategyVisualSpec | undefined,
+      engineType: data.strategy.engineType,
+      compilerSpec: data.strategy.compilerSpec as CompiledStrategySpec | undefined,
+    };
 
     const stratBase = {
-      docId: createdDocId,
+      docId: '',
+      traderName: inferredTraderName,
       name: data.strategy.name,
       sourceLabel: docBase.title,
       methodology: data.strategy.methodology,
@@ -2676,36 +3055,109 @@ export default function App() {
       entryRules: data.strategy.entryRules,
       exitRules: data.strategy.exitRules,
       description: data.strategy.description,
-      compilerSpec: data.strategy.compilerSpec,
+      pineScript: pineMeta.pineScript,
+      visualSpec: pineMeta.visualSpec,
+      compilerSpec: pineMeta.compilerSpec,
       isActive: true,
     };
 
-    const pineMeta: StrategyPineCacheEntry = {
-      pineScript: typeof data.strategy.pineScript === 'string' ? data.strategy.pineScript : undefined,
-      visualSpec: data.strategy.visualSpec as StrategyVisualSpec | undefined,
-      engineType: data.strategy.engineType,
-      compilerSpec: data.strategy.compilerSpec as CompiledStrategySpec | undefined,
-    };
-    writeStrategyPineMeta([`name:${stratBase.name}`], pineMeta);
-
+    let createdDocId = '';
+    let persistedStrategyId = '';
     if (user?.uid) {
-      const stratId = await saveStrategyToFirestore(user.uid, stratBase);
-      writeStrategyPineMeta([stratId, `name:${stratBase.name}`], pineMeta);
-      setActiveStrategyId(stratId);
+      // Build deterministic, idempotent persistence bundle (doc + trader + strategy + v1 + chunked overflow artifacts)
+      const pendingPayload = buildPendingExtractionPayload({
+        uid: user.uid,
+        idempotencyKey: kbIdempotencyKey,
+        docData: docBase,
+        stratBase,
+        inferredTraderName,
+      });
+      createdDocId = pendingPayload.docId;
+      persistedStrategyId = pendingPayload.strategyId;
+      try {
+        const saved = await persistExtractedKnowledgeAtomically(user.uid, pendingPayload, {
+          persistKnowledgeDoc: true,
+          changeNote: `Extracted and persisted from ${docBase.title}`,
+        });
+        createdDocId = saved.docId;
+        persistedStrategyId = saved.strategyId;
+        migratedStrategyIdsRef.current.add(saved.strategyId);
+        setActiveStrategyId(saved.strategyId);
+        setPersistenceWarning(null);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        // Surface extracted result immediately in local UI WITHOUT losing it or rerunning Gemini on retry
+        setDocuments((prev) => {
+          if (prev.some((d) => d.id === createdDocId)) return prev;
+          return [{ id: createdDocId, ...docBase, createdAt: new Date().toISOString() }, ...prev];
+        });
+        setStrategies((prev) => {
+          if (prev.some((s) => s.id === persistedStrategyId)) return prev;
+          return [
+            {
+              id: persistedStrategyId,
+              ...pendingPayload.stratBase,
+              traderId: pendingPayload.traderId,
+              traderName: inferredTraderName,
+              strategyVersion: 1,
+              latestApprovedVersion: 0,
+              approvalStatus: 'DRAFT_PENDING_APPROVAL',
+              executionRestricted: computeExecutionRestricted(pendingPayload.stratBase),
+              schemaVersion: 2,
+              correctionCount: 0,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+            ...prev,
+          ];
+        });
+        setActiveStrategyId(persistedStrategyId);
+        setPersistenceWarning({
+          ...pendingPayload,
+          lastError: errMsg,
+          attemptCount: 1,
+        });
+      }
     } else {
+      createdDocId = `doc-${Date.now()}`;
+      setDocuments((prev) => [
+        { id: createdDocId, ...docBase, createdAt: new Date().toISOString() },
+        ...prev,
+      ]);
       const localId = `strat-${Date.now()}`;
+      persistedStrategyId = localId;
       writeStrategyPineMeta([localId, `name:${stratBase.name}`], pineMeta);
+      const localTraderId = makeDeterministicTraderId('guest', inferredTraderName);
       setStrategies((prev) => [
         {
           id: localId,
           ...stratBase,
-          ...pineMeta,
+          docId: createdDocId,
+          traderId: localTraderId,
+          traderName: inferredTraderName,
+          strategyVersion: 1,
+          latestApprovedVersion: 0,
+          approvalStatus: 'DRAFT_PENDING_APPROVAL',
+          executionRestricted: computeExecutionRestricted(stratBase),
+          schemaVersion: 2,
+          correctionCount: 0,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         },
         ...prev,
       ]);
       setActiveStrategyId(localId);
+    }
+
+    if (data.workflowRun) {
+      const boundRun: WorkflowRun = {
+        ...(data.workflowRun as WorkflowRun),
+        strategyId: persistedStrategyId,
+        strategyVersion: 1,
+        sourceId: createdDocId || undefined,
+      };
+      data.workflowRun = boundRun;
+      recordWorkflowRun(boundRun);
     }
 
     // Sync extracted strategy indicators cleanly (zero unrequested MAs on pure price action)
@@ -2778,6 +3230,8 @@ export default function App() {
       content: formatStrategyExtractionChatSummary(`"${file.name}"`, extracted),
       symbol: activeSymbol,
       createdAt: new Date().toISOString(),
+      intentTier: extracted?.workflowRun?.intentTier,
+      workflowRun: extracted?.workflowRun,
     };
     setMessages((prev) => [...prev, notice]);
     if (user?.uid) await saveChatMessageToFirestore(user.uid, notice);
@@ -2814,6 +3268,8 @@ export default function App() {
       content: formatStrategyExtractionChatSummary('the YouTube video', extracted),
       symbol: activeSymbol,
       createdAt: new Date().toISOString(),
+      intentTier: extracted?.workflowRun?.intentTier,
+      workflowRun: extracted?.workflowRun,
     };
     setMessages((prev) => [...prev, notice]);
     if (user?.uid) await saveChatMessageToFirestore(user.uid, notice);
@@ -2841,25 +3297,46 @@ export default function App() {
       ...stratBase
     } = rawStrat;
     const finalPine = returnedPine || pineCode;
+    const inferredTraderName = inferTraderNameFromStrategy({
+      sourceLabel: stratBase.sourceLabel,
+      name: stratBase.name,
+      methodology: stratBase.methodology,
+    });
+    const fullStratBase = {
+      ...stratBase,
+      traderName: inferredTraderName,
+      pineScript: finalPine,
+      visualSpec,
+      compilerSpec,
+    };
     const pineMeta: StrategyPineCacheEntry = {
       pineScript: finalPine,
       visualSpec,
       engineType: stratBase.engineType,
       compilerSpec,
     };
-    writeStrategyPineMeta([`name:${stratBase.name}`], pineMeta);
 
     let newId = `strat-${Date.now()}`;
     if (user?.uid) {
-      newId = await saveStrategyToFirestore(user.uid, stratBase);
-      writeStrategyPineMeta([newId, `name:${stratBase.name}`], pineMeta);
+      const saved = await saveStrategyToFirestore(user.uid, fullStratBase, {
+        traderName: inferredTraderName,
+        changeNote: 'Compiled from custom Pine Script editor',
+      });
+      newId = saved.id;
+      migratedStrategyIdsRef.current.add(newId);
     } else {
       writeStrategyPineMeta([newId, `name:${stratBase.name}`], pineMeta);
       setStrategies((prev) => [
         {
           id: newId,
-          ...stratBase,
-          ...pineMeta,
+          ...fullStratBase,
+          traderId: makeDeterministicTraderId('guest', inferredTraderName),
+          strategyVersion: 1,
+          latestApprovedVersion: 0,
+          approvalStatus: 'DRAFT_PENDING_APPROVAL',
+          executionRestricted: computeExecutionRestricted(fullStratBase),
+          schemaVersion: 2,
+          correctionCount: 0,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         },
@@ -2879,10 +3356,13 @@ export default function App() {
         engineType?: TradingStrategy['engineType'];
       },
     ) => {
+      const target = strategies.find((s) => s.id === strategyId);
       setStrategies((prev) =>
         prev.map((s) => {
           if (s.id !== strategyId) return s;
-          writeStrategyPineMeta([s.id, `name:${s.name}`], patch);
+          if (!user?.uid) {
+            writeStrategyPineMeta([s.id, `name:${s.name}`], patch);
+          }
           return {
             ...s,
             pineScript: patch.pineScript,
@@ -2892,8 +3372,13 @@ export default function App() {
           };
         }),
       );
+      if (user?.uid && target) {
+        updateStrategyPineInFirestore(user.uid, target, patch).catch((err) => {
+          console.warn('[Firestore] Failed to persist Pine update:', err);
+        });
+      }
     },
-    [],
+    [strategies, user?.uid],
   );
 
   const handleSendChatMessage = async (text: string, onProgress?: (step: string) => void) => {
@@ -2908,11 +3393,15 @@ export default function App() {
     if (user?.uid) await saveChatMessageToFirestore(user.uid, userMsg);
 
     const payloadBody = JSON.stringify({
+      ownerId: user?.uid || 'guest',
+      idempotencyKey: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       message: text,
       history: messages.slice(-8).map((m) => ({ role: m.role, content: m.content })),
       symbol: activeSymbol,
       timeframe,
       activeStrategy,
+      strategies,
+      traders,
       settings,
       tradesTodayCount,
       openTradesCount,
@@ -2983,24 +3472,45 @@ export default function App() {
       }
     }
 
-    // If the AI executed a live backtest directly, overlay trades & summary right onto the chart!
+    // If the AI executed a live backtest directly, overlay valid completed trades & summary on the chart
     let backtestSummary: ChatMessage['backtestSummary'] | undefined;
     if (data.backtestResult) {
       const bt = data.backtestResult as BacktestResult;
       setLatestBacktest(bt);
-      setOverlayBacktestOnChart(true);
-      if (bt.symbol && bt.symbol !== activeSymbol) {
-        setActiveSymbol(bt.symbol);
+      if (bt.executionFingerprint) {
+        completedBacktestCacheRef.current.set(bt.executionFingerprint, bt);
       }
-      if (bt.timeframe && bt.timeframe !== timeframe) {
-        setTimeframe(bt.timeframe);
-      }
-      if (bt.trades.length > 0) {
-        const focusTrade = bt.trades[bt.trades.length - 1];
-        setFocusTimestamp(focusTrade.entryTime);
+      const isCompleted = bt.status !== 'BLOCKED' && bt.status !== 'FAILED' && bt.status !== 'INSUFFICIENT_DATA';
+      setOverlayBacktestOnChart(isCompleted);
+      setBacktestLifecycle(
+        bt.status === 'BLOCKED'
+          ? 'blocked'
+          : bt.status === 'FAILED' || bt.status === 'INSUFFICIENT_DATA'
+            ? 'failed'
+            : 'completed',
+      );
+      setBacktestStatusMessage(isCompleted ? null : bt.verdictReason);
+      setBacktestError(bt.status === 'FAILED' ? bt.verdictReason : null);
+
+      if (isCompleted) {
+        if (bt.strategyId && bt.strategyId !== activeStrategyId && strategies.some((s) => s.id === bt.strategyId)) {
+          setActiveStrategyId(bt.strategyId);
+        }
+        if (bt.symbol && bt.symbol !== activeSymbol) {
+          setActiveSymbol(bt.symbol);
+        }
+        if (bt.timeframe && bt.timeframe !== timeframe) {
+          setTimeframe(bt.timeframe);
+        }
+        if (bt.trades.length > 0) {
+          const focusTrade = bt.trades[bt.trades.length - 1];
+          setFocusTimestamp(focusTrade.entryTime);
+        }
       }
       if (user?.uid) saveBacktestToFirestore(user.uid, bt).catch(() => {});
       backtestSummary = {
+        strategyId: bt.strategyId,
+        strategyVersion: bt.strategyVersion,
         strategyName: bt.strategyName,
         symbol: bt.symbol,
         timeframe: bt.timeframe,
@@ -3013,8 +3523,15 @@ export default function App() {
         maxDrawdownPct: bt.maxDrawdownPct,
         verdict: bt.verdict,
         verdictReason: bt.verdictReason,
+        status: bt.status,
+        failureCategory: bt.failureCategory,
+        initialCapital: bt.configUsed?.initialCapital ?? bt.initialCapital,
+        riskPerTradePct: bt.configUsed?.riskPerTradePct,
+        enforceSessionSchedule: bt.configUsed?.enforceSessionSchedule ?? bt.sessionRespect,
+        executionFingerprint: bt.executionFingerprint,
+        htfDataStatus: bt.htfDataStatus,
       };
-      if (data.chartAction?.startLiveReplay) {
+      if (isCompleted && data.chartAction?.startLiveReplay) {
         void startLiveAiReplay({
           symbol: bt.symbol,
           timeframe: bt.timeframe,
@@ -3072,12 +3589,18 @@ export default function App() {
       ]);
     }
 
+    if (data.workflowRun) {
+      recordWorkflowRun(data.workflowRun as WorkflowRun);
+    }
+
     const assistantMsg: ChatMessage = {
       id: `msg-a-${Date.now()}`,
       role: 'assistant',
       content: data.reply,
       symbol: activeSymbol,
       createdAt: new Date().toISOString(),
+      intentTier: data.intentTier,
+      workflowRun: data.workflowRun,
       agentTrace: data.agentTrace,
       backtestSummary,
       tradeTicket: data.tradeTicket
@@ -3096,6 +3619,106 @@ export default function App() {
         symbol: assistantMsg.symbol,
       });
     }
+  };
+
+  const handleReviseWorkflowStage = async (
+    strategyId: string,
+    fromStage: AgentStageNumber,
+    note?: string,
+  ) => {
+    const target = strategies.find((s) => s.id === strategyId);
+    if (!target) throw new Error('Strategy not found.');
+    const previousWorkflowRun = workflowRuns.find(
+      (r) =>
+        (r.strategyId && r.strategyId === strategyId) ||
+        (target.sourceId && r.sourceId && r.sourceId === target.sourceId),
+    );
+    const res = await fetch('/api/workflows/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ownerId: user?.uid || 'guest',
+        idempotencyKey: `rev-${strategyId}-${fromStage}-${Date.now()}`,
+        message: note || `Targeted revision from Stage ${fromStage} for ${target.name}`,
+        symbol: activeSymbol,
+        timeframe: target.timeframe || timeframe,
+        strategy: target,
+        traders,
+        settings,
+        traderProfile,
+        behaviorReport,
+        revisionFromStage: fromStage,
+        previousWorkflowRun,
+        revisionNote: note,
+        forceFullPipeline: true,
+      }),
+    });
+    const json = (await res.json()) as {
+      workflowRun?: WorkflowRun;
+      pineCode?: string;
+      strategyVersionSnapshot?: { newVersion: number };
+      error?: string;
+    };
+    if (!res.ok || !json.workflowRun) {
+      throw new Error(json.error || 'Workflow stage revision failed.');
+    }
+    const boundRun: WorkflowRun = {
+      ...json.workflowRun,
+      strategyId,
+      strategyVersion:
+        json.strategyVersionSnapshot?.newVersion ??
+        json.workflowRun.strategyVersion ??
+        target.strategyVersion ??
+        1,
+    };
+    recordWorkflowRun(boundRun);
+
+    const nextVer = json.strategyVersionSnapshot?.newVersion;
+    if (nextVer || json.pineCode) {
+      setStrategies((prev) =>
+        prev.map((s) =>
+          s.id === strategyId
+            ? {
+                ...s,
+                ...(nextVer ? { strategyVersion: nextVer, approvalStatus: 'REVISION_REQUESTED' } : {}),
+                ...(json.pineCode ? { pineScript: json.pineCode } : {}),
+                updatedAt: new Date().toISOString(),
+              }
+            : s,
+        ),
+      );
+      if (user?.uid && json.pineCode) {
+        await updateStrategyPineInFirestore(user.uid, target, { pineScript: json.pineCode }).catch(
+          () => {},
+        );
+      }
+    }
+  };
+
+  const handleResumeWorkflowRun = async (runId: string, fromStage?: AgentStageNumber) => {
+    const res = await fetch('/api/workflows/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runId, fromStage }),
+    });
+    const json = (await res.json()) as { workflowRun?: WorkflowRun; error?: string };
+    if (!res.ok || !json.workflowRun) {
+      throw new Error(json.error || 'Unable to resume workflow run.');
+    }
+    recordWorkflowRun(json.workflowRun);
+  };
+
+  const handleCancelWorkflowRun = async (runId: string) => {
+    const res = await fetch('/api/workflows/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runId }),
+    });
+    const json = (await res.json()) as { run?: WorkflowRun; error?: string };
+    if (!res.ok || !json.run) {
+      throw new Error(json.error || 'Unable to cancel workflow run.');
+    }
+    recordWorkflowRun(json.run);
   };
 
   // Paper Order Ticket Handler
@@ -3330,26 +3953,222 @@ export default function App() {
     timeframe: Timeframe;
     initialCapital: number;
     enforceSessionSchedule: boolean;
+    riskPerTradePct?: number;
+    configSourceOfTruth?: 'user_profile' | 'manual_override' | 'chat_override' | 'default';
     startDate?: string;
     endDate?: string;
   }): Promise<BacktestResult> => {
-    const res = await fetch('/api/backtest/run', {
+    setBacktestLifecycle('running');
+    setBacktestError(null);
+    setBacktestStatusMessage(null);
+    try {
+      const res = await fetch('/api/backtest/run', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...params,
+          riskPerTradePct: params.riskPerTradePct ?? defaultRiskPerTradePct,
+          timezone: settings.timezone,
+          activeSessions: settings.activeSessions,
+          maxTradesPerDay: settings.maxTradesPerDay,
+          traderProfile,
+          settings,
+        }),
+      });
+      const data = (await res.json()) as BacktestResult & { error?: string };
+      if (!res.ok) {
+        const errMsg = data.error || `Backtest failed (${res.status}).`;
+        setBacktestLifecycle('failed');
+        setBacktestError(errMsg);
+        setBacktestStatusMessage(errMsg);
+        throw new Error(errMsg);
+      }
+      setLatestBacktest(data);
+      if (data.executionFingerprint && data.status !== 'FAILED') {
+        completedBacktestCacheRef.current.set(data.executionFingerprint, data);
+      }
+      const isCompleted =
+        data.status !== 'BLOCKED' &&
+        data.status !== 'FAILED' &&
+        data.status !== 'INSUFFICIENT_DATA';
+      setOverlayBacktestOnChart(isCompleted);
+      setBacktestLifecycle(
+        data.status === 'BLOCKED'
+          ? 'blocked'
+          : data.status === 'FAILED' || data.status === 'INSUFFICIENT_DATA'
+            ? 'failed'
+            : 'completed',
+      );
+      setBacktestStatusMessage(isCompleted ? null : data.verdictReason);
+      setBacktestError(data.status === 'FAILED' ? data.verdictReason : null);
+      if (user?.uid) await saveBacktestToFirestore(user.uid, data);
+      return data;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Backtest failed.';
+      setBacktestLifecycle('failed');
+      setBacktestError(msg);
+      setBacktestStatusMessage(msg);
+      throw err instanceof Error ? err : new Error(msg);
+    }
+  };
+
+  // Automatic lifecycle-managed backtesting orchestration with fingerprint deduplication, AbortController, and retry support
+  useEffect(() => {
+    if (activeTab !== 'workspace' || replayMode !== 'idle' || !activeStrategy) {
+      return;
+    }
+
+    const eligibility = validateBacktestEligibility(activeStrategy, timeframe);
+    if (!eligibility.eligible) {
+      setBacktestLifecycle('blocked');
+      setBacktestError(null);
+      setBacktestStatusMessage(
+        eligibility.reasons[0] ||
+          `Strategy "${activeStrategy.name}" is blocked from autonomous execution until missing rules are resolved.`,
+      );
+      if (latestBacktest && latestBacktest.strategyId !== activeStrategy.id) {
+        setOverlayBacktestOnChart(false);
+      }
+      return;
+    }
+
+    const loadedBars = barsByKey[`${activeSymbol}:${timeframe}`];
+    if (!loadedBars || loadedBars.length < 15) {
+      setBacktestLifecycle('loading_data');
+      setBacktestStatusMessage(`Loading ${activeSymbol} (${timeframe.toUpperCase()}) bars…`);
+      return;
+    }
+
+    const unifiedCfg = resolveUnifiedBacktestConfig({
+      strategy: activeStrategy,
+      traderProfile,
+      settings,
+    });
+    const dsIdentity = computeIsomorphicDatasetIdentity(loadedBars);
+    const executionFingerprint = computeBacktestExecutionFingerprint({
+      strategy: activeStrategy,
+      symbol: activeSymbol,
+      timeframe,
+      datasetIdentity: dsIdentity,
+      config: unifiedCfg.snapshot,
+    });
+
+    const cached = completedBacktestCacheRef.current.get(executionFingerprint);
+    if (cached && cached.status !== 'FAILED') {
+      const isCompleted =
+        cached.status !== 'BLOCKED' &&
+        cached.status !== 'INSUFFICIENT_DATA';
+      setLatestBacktest((prev) =>
+        prev?.executionFingerprint === executionFingerprint ? prev : cached,
+      );
+      setOverlayBacktestOnChart(isCompleted);
+      setBacktestLifecycle(
+        cached.status === 'BLOCKED'
+          ? 'blocked'
+          : cached.status === 'INSUFFICIENT_DATA'
+            ? 'failed'
+            : 'completed',
+      );
+      setBacktestError(null);
+      setBacktestStatusMessage(isCompleted ? null : cached.verdictReason);
+      return;
+    }
+
+    if (inFlightBacktestFpRef.current === executionFingerprint) return;
+
+    const controller = new AbortController();
+    inFlightBacktestFpRef.current = executionFingerprint;
+    setBacktestLifecycle('running');
+    setBacktestError(null);
+    setBacktestStatusMessage(
+      `Evaluating ${activeStrategy.name} on ${activeSymbol} (${timeframe.toUpperCase()})…`,
+    );
+
+    fetch('/api/backtest/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
-        ...params,
-        timezone: settings.timezone,
-        activeSessions: settings.activeSessions,
-        maxTradesPerDay: settings.maxTradesPerDay,
+        strategy: activeStrategy,
+        symbol: activeSymbol,
+        timeframe,
+        initialCapital: unifiedCfg.initialCapital,
+        riskPerTradePct: unifiedCfg.riskPerTradePct,
+        enforceSessionSchedule: unifiedCfg.enforceSessionSchedule,
+        timezone: unifiedCfg.timezone,
+        activeSessions: unifiedCfg.activeSessions,
+        maxTradesPerDay: unifiedCfg.maxTradesPerDay,
+        executionAssumptions: unifiedCfg.assumptions,
+        configSourceOfTruth: unifiedCfg.snapshot.sourceOfTruth,
+        traderProfile,
+        settings,
       }),
-    });
-    const data = (await res.json()) as BacktestResult & { error?: string };
-    if (!res.ok) throw new Error(data.error || 'Backtest failed.');
-    setLatestBacktest(data);
-    setOverlayBacktestOnChart(true);
-    if (user?.uid) await saveBacktestToFirestore(user.uid, data);
-    return data;
-  };
+    })
+      .then(async (res) => {
+        const json = (await res.json()) as BacktestResult & { error?: string };
+        if (!res.ok) {
+          throw new Error(json.error || `Automatic backtest failed (${res.status}).`);
+        }
+        return json;
+      })
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        completedBacktestCacheRef.current.set(executionFingerprint, data);
+        if (data.executionFingerprint) {
+          completedBacktestCacheRef.current.set(data.executionFingerprint, data);
+        }
+        const isCompleted =
+          data.status !== 'BLOCKED' &&
+          data.status !== 'FAILED' &&
+          data.status !== 'INSUFFICIENT_DATA';
+        setLatestBacktest(data);
+        setOverlayBacktestOnChart(isCompleted);
+        setBacktestLifecycle(
+          data.status === 'BLOCKED'
+            ? 'blocked'
+            : data.status === 'FAILED' || data.status === 'INSUFFICIENT_DATA'
+              ? 'failed'
+              : 'completed',
+        );
+        setBacktestError(data.status === 'FAILED' ? data.verdictReason : null);
+        setBacktestStatusMessage(isCompleted ? null : data.verdictReason);
+        if (user?.uid) {
+          saveBacktestToFirestore(user.uid, data).catch(() => {});
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Automatic backtest failed.';
+        setBacktestLifecycle('failed');
+        setBacktestError(msg);
+        setBacktestStatusMessage(msg);
+      })
+      .finally(() => {
+        if (inFlightBacktestFpRef.current === executionFingerprint) {
+          inFlightBacktestFpRef.current = '';
+        }
+      });
+
+    return () => {
+      controller.abort();
+      if (inFlightBacktestFpRef.current === executionFingerprint) {
+        inFlightBacktestFpRef.current = '';
+      }
+    };
+  }, [
+    activeTab,
+    replayMode,
+    activeStrategy,
+    activeSymbol,
+    timeframe,
+    barsByKey,
+    traderProfile,
+    settings,
+    user?.uid,
+    backtestRetryNonce,
+  ]);
 
   const handleCloseTrade = useCallback(
     async (trade: TradeRecord, exitPrice: number) => {
@@ -4434,6 +5253,38 @@ export default function App() {
         </div>
       )}
 
+      {persistenceWarning && (
+        <div className="relative z-40 px-4 py-2 text-xs bg-amber-500/10 text-amber-600 dark:text-amber-400 border-b border-amber-500/30 flex items-center justify-between gap-3">
+          <div className="min-w-0 truncate">
+            <span className="font-medium">Analysis saved locally — cloud sync incomplete.</span>{' '}
+            <span className="opacity-80">
+              Retry saves directly without rerunning AI analysis ({persistenceWarning.attemptCount} attempt{persistenceWarning.attemptCount === 1 ? '' : 's'}).
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={retryingPersistence}
+              onClick={handleRetryPersistence}
+              className="px-2.5 py-1 text-xs font-medium bg-amber-500 text-white rounded hover:bg-amber-600 disabled:opacity-60 transition-colors shadow-sm"
+            >
+              {retryingPersistence ? 'Retrying…' : 'Retry saving'}
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss persistence warning"
+              onClick={() => {
+                if (user?.uid) clearPendingPersistenceDraft(user.uid);
+                setPersistenceWarning(null);
+              }}
+              className="p-0.5 rounded hover:bg-amber-500/20"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Body */}
       <main className="flex-1 min-h-0 flex">
         {/* Left Main Content Area (Supercharts Workspace or Sub-views) */}
@@ -4565,11 +5416,20 @@ export default function App() {
                             pricescale={paneMeta?.pricescale}
                             timeframe={pane.timeframe}
                             bars={displayedBars}
-                            htfBars={
-                              !['1d', '1w', '1M', '3M', '6M', '12M'].includes(pane.timeframe)
+                            htfBars={(() => {
+                              const paneHierarchy = resolveTraderTimeframeHierarchy(
+                                activeStrategy,
+                                pane.timeframe,
+                              );
+                              const biasTf = paneHierarchy.biasTimeframe;
+                              if (biasTf && biasTf !== pane.timeframe) {
+                                const resolved = barsByKey[`${pane.symbol}:${biasTf}`];
+                                if (resolved && resolved.length > 0) return resolved;
+                              }
+                              return !['1d', '1w', '1M', '3M', '6M', '12M'].includes(pane.timeframe)
                                 ? barsByKey[`${pane.symbol}:1d`] ?? []
-                                : []
-                            }
+                                : [];
+                            })()}
                             marketStatus={
                               paneMeta ? sessionStatus?.marketHours?.[paneMeta.market] : undefined
                             }
@@ -4577,21 +5437,42 @@ export default function App() {
                             customStudies={isFocused ? customStudies : []}
                             activeStrategy={isFocused ? activeStrategy : null}
                             trades={trades}
-                            backtestTrades={
-                              isFocused &&
-                              overlayBacktestOnChart &&
-                              latestBacktest?.symbol === pane.symbol &&
-                              replayMode === 'idle'
+                            backtestTrades={(() => {
+                              if (!isFocused || !overlayBacktestOnChart || replayMode !== 'idle' || !latestBacktest) {
+                                return [];
+                              }
+                              return doesBacktestOverlayMatchPane(
+                                latestBacktest,
+                                { symbol: pane.symbol, timeframe: pane.timeframe },
+                                activeStrategy,
+                                fullPaneBars,
+                              )
                                 ? latestBacktest.trades
-                                : []
-                            }
-                            backtestResult={
-                              isFocused &&
-                              overlayBacktestOnChart &&
-                              latestBacktest?.symbol === pane.symbol &&
-                              replayMode === 'idle'
+                                : [];
+                            })()}
+                            backtestResult={(() => {
+                              if (!isFocused || !overlayBacktestOnChart || replayMode !== 'idle' || !latestBacktest) {
+                                return null;
+                              }
+                              return doesBacktestOverlayMatchPane(
+                                latestBacktest,
+                                { symbol: pane.symbol, timeframe: pane.timeframe },
+                                activeStrategy,
+                                fullPaneBars,
+                              )
                                 ? latestBacktest
-                                : null
+                                : null;
+                            })()}
+                            backtestLifecycle={isFocused ? backtestLifecycle : 'idle'}
+                            backtestStatusMessage={isFocused ? backtestStatusMessage : null}
+                            backtestError={isFocused ? backtestError : null}
+                            onRetryBacktest={
+                              isFocused
+                                ? () => {
+                                    inFlightBacktestFpRef.current = '';
+                                    setBacktestRetryNonce((n) => n + 1);
+                                  }
+                                : undefined
                             }
                             onDismissBacktestOverlay={() => setOverlayBacktestOnChart(false)}
                             replayTrades={
@@ -4805,6 +5686,8 @@ export default function App() {
                           plannedTrades: latestBacktest?.trades,
                         });
                       }}
+                      onResumeWorkflow={handleResumeWorkflowRun}
+                      onCancelWorkflow={handleCancelWorkflowRun}
                       autoTradeEnabled={autoTradeEnabled}
                       onToggleAutoTrade={() => setAutoTradeEnabled((v) => !v)}
                       onClose={() => setRightDrawer('none')}
@@ -4957,47 +5840,85 @@ export default function App() {
                 setActiveStrategyId(id);
                 setActiveTab('backtester');
               }}
-              onApproveStrategySpec={(id) => {
+              onApproveStrategySpec={async (id) => {
+                const target = strategies.find((s) => s.id === id);
+                if (!target?.compilerSpec) return;
+                const version = Math.max(1, target.strategyVersion ?? 1);
+                const updatedSpec: CompiledStrategySpec = {
+                  ...target.compilerSpec,
+                  learning_stage: '03_IMPLEMENTED',
+                  implementation_spec: target.compilerSpec.implementation_spec
+                    ? {
+                        ...target.compilerSpec.implementation_spec,
+                        approval_status: 'APPROVED',
+                      }
+                    : undefined,
+                };
                 setStrategies((prev) =>
-                  prev.map((s) => {
-                    if (s.id !== id || !s.compilerSpec) return s;
-                    const updatedSpec: CompiledStrategySpec = {
-                      ...s.compilerSpec,
-                      learning_stage: '03_IMPLEMENTED',
-                      implementation_spec: s.compilerSpec.implementation_spec
-                        ? {
-                            ...s.compilerSpec.implementation_spec,
-                            approval_status: 'APPROVED',
-                          }
-                        : undefined,
-                    };
-                    writeStrategyPineMeta([s.id, `name:${s.name}`], { compilerSpec: updatedSpec });
-                    return { ...s, compilerSpec: updatedSpec, updatedAt: new Date().toISOString() };
-                  }),
+                  prev.map((s) =>
+                    s.id === id
+                      ? {
+                          ...s,
+                          approvalStatus: 'APPROVED',
+                          latestApprovedVersion: version,
+                          compilerSpec: updatedSpec,
+                          updatedAt: new Date().toISOString(),
+                        }
+                      : s,
+                  ),
                 );
+                if (user?.uid) {
+                  await approveStrategyVersionInFirestore(
+                    user.uid,
+                    { ...target, compilerSpec: updatedSpec },
+                    `Trader approved strategy v${version}`,
+                  );
+                } else {
+                  writeStrategyPineMeta([target.id, `name:${target.name}`], { compilerSpec: updatedSpec });
+                }
               }}
-              onAddSpecRevisionNote={(id, note) => {
+              onAddSpecRevisionNote={async (id, note) => {
+                const target = strategies.find((s) => s.id === id);
+                if (!target?.compilerSpec?.implementation_spec) return;
+                const spec = target.compilerSpec.implementation_spec;
+                const nextVersion = Math.max(1, target.strategyVersion ?? 1) + 1;
+                const updatedSpec: CompiledStrategySpec = {
+                  ...target.compilerSpec,
+                  learning_stage: '02_SPEC_PENDING',
+                  implementation_spec: {
+                    ...spec,
+                    approval_status: 'REVISION_REQUESTED',
+                    revision_number: nextVersion,
+                    revision_notes: [
+                      ...(spec.revision_notes || []),
+                      { note, createdAt: new Date().toISOString() },
+                    ].slice(-20),
+                  },
+                };
                 setStrategies((prev) =>
-                  prev.map((s) => {
-                    if (s.id !== id || !s.compilerSpec?.implementation_spec) return s;
-                    const spec = s.compilerSpec.implementation_spec;
-                    const updatedSpec: CompiledStrategySpec = {
-                      ...s.compilerSpec,
-                      learning_stage: '02_SPEC_PENDING',
-                      implementation_spec: {
-                        ...spec,
-                        approval_status: 'REVISION_REQUESTED',
-                        revision_number: (spec.revision_number || 1) + 1,
-                        revision_notes: [
-                          ...(spec.revision_notes || []),
-                          { note, createdAt: new Date().toISOString() },
-                        ].slice(-20),
-                      },
-                    };
-                    writeStrategyPineMeta([s.id, `name:${s.name}`], { compilerSpec: updatedSpec });
-                    return { ...s, compilerSpec: updatedSpec, updatedAt: new Date().toISOString() };
-                  }),
+                  prev.map((s) =>
+                    s.id === id
+                      ? {
+                          ...s,
+                          strategyVersion: nextVersion,
+                          approvalStatus: 'REVISION_REQUESTED',
+                          compilerSpec: updatedSpec,
+                          updatedAt: new Date().toISOString(),
+                        }
+                      : s,
+                  ),
                 );
+                if (user?.uid) {
+                  await recordStrategyRevisionInFirestore(
+                    user.uid,
+                    target,
+                    note,
+                    updatedSpec,
+                    'user_revision',
+                  );
+                } else {
+                  writeStrategyPineMeta([target.id, `name:${target.name}`], { compilerSpec: updatedSpec });
+                }
               }}
               onValidateStrategy={async (id) => {
                 const target = strategies.find((s) => s.id === id);
@@ -5016,19 +5937,116 @@ export default function App() {
                   throw new Error(json.error || 'Strategy validation failed.');
                 }
                 const report = json.report;
-                setStrategies((prev) =>
-                  prev.map((s) => {
-                    if (s.id !== id || !s.compilerSpec) return s;
-                    const updatedSpec: CompiledStrategySpec = {
-                      ...s.compilerSpec,
-                      learning_stage: report.overallStatus === 'BLOCKED' ? s.compilerSpec.learning_stage : '04_VALIDATED',
+                const updatedSpec: CompiledStrategySpec | undefined = target.compilerSpec
+                  ? {
+                      ...target.compilerSpec,
+                      learning_stage:
+                        report.overallStatus === 'BLOCKED'
+                          ? target.compilerSpec.learning_stage
+                          : '04_VALIDATED',
                       validation_report: report,
-                    };
-                    writeStrategyPineMeta([s.id, `name:${s.name}`], { compilerSpec: updatedSpec });
-                    return { ...s, compilerSpec: updatedSpec, updatedAt: new Date().toISOString() };
-                  }),
+                    }
+                  : undefined;
+                setStrategies((prev) =>
+                  prev.map((s) =>
+                    s.id === id && updatedSpec
+                      ? {
+                          ...s,
+                          compilerSpec: updatedSpec,
+                          executionRestricted: computeExecutionRestricted({ ...s, compilerSpec: updatedSpec }),
+                          updatedAt: new Date().toISOString(),
+                        }
+                      : s,
+                  ),
                 );
+                if (user?.uid) {
+                  await recordStrategyValidationInFirestore(user.uid, target, report);
+                } else if (updatedSpec) {
+                  writeStrategyPineMeta([target.id, `name:${target.name}`], { compilerSpec: updatedSpec });
+                }
               }}
+              onRunParityAudit={async (id) => {
+                const target = strategies.find((s) => s.id === id);
+                if (!target) throw new Error('Strategy not found.');
+                const res = await fetch('/api/strategies/parity', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    strategy: target,
+                    symbol: activeSymbol,
+                    timeframe: target.timeframe || timeframe,
+                  }),
+                });
+                const json = (await res.json()) as {
+                  audit?: PineCodeAuditReport;
+                  parity?: StrategyParityReport;
+                  error?: string;
+                };
+                if (!res.ok || !json.audit || !json.parity) {
+                  throw new Error(json.error || 'Audit & parity verification failed.');
+                }
+                if (user?.uid) {
+                  await Promise.all([
+                    recordStrategyAuditInFirestore(user.uid, target, json.audit),
+                    recordStrategyParityInFirestore(user.uid, target, json.parity),
+                  ]);
+                }
+                return { audit: json.audit, parity: json.parity };
+              }}
+              onVerifyTradingViewCsv={async (id, csvText) => {
+                const target = strategies.find((s) => s.id === id);
+                if (!target) throw new Error('Strategy not found.');
+                const res = await fetch('/api/strategies/verify-tradingview', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    strategy: target,
+                    symbol: activeSymbol,
+                    timeframe: target.timeframe || timeframe,
+                    csvText,
+                  }),
+                });
+                const json = (await res.json()) as {
+                  report?: ExternalTradingViewVerificationReport;
+                  error?: string;
+                };
+                if (!res.ok || !json.report) {
+                  throw new Error(json.error || 'TradingView CSV verification failed.');
+                }
+                if (user?.uid) {
+                  const savedEntry = await recordTradingViewVerificationInFirestore(
+                    user.uid,
+                    target,
+                    json.report,
+                  );
+                  setStrategies((prev) =>
+                    prev.map((s) =>
+                      s.id === id
+                        ? {
+                            ...s,
+                            tvVerificationHistory: [
+                              savedEntry,
+                              ...(s.tvVerificationHistory || []),
+                            ].slice(0, 30),
+                          }
+                        : s,
+                    ),
+                  );
+                }
+                return json.report;
+              }}
+              workflowRuns={workflowRuns}
+              onReviseWorkflowStage={handleReviseWorkflowStage}
+              onResumeWorkflowRun={handleResumeWorkflowRun}
+              onCancelWorkflowRun={handleCancelWorkflowRun}
+              onLoadStrategyHistory={
+                user?.uid
+                  ? async (id) => {
+                      const hist = await fetchStrategyHistory(user.uid, id);
+                      return { tvVerifications: hist.tvVerifications };
+                    }
+                  : undefined
+              }
               onDeleteDoc={handleDeleteDoc}
               onDeleteStrategy={handleDeleteStrategy}
             />
@@ -5041,9 +6059,17 @@ export default function App() {
               selectedStrategyId={activeStrategyId}
               selectedSymbol={activeSymbol}
               settings={settings}
+              defaultInitialCapital={defaultUnifiedCapital}
+              defaultRiskPerTradePct={defaultRiskPerTradePct}
+              lifecycleState={backtestLifecycle}
+              lifecycleError={backtestError}
               darkMode={darkMode}
               latestResult={latestBacktest}
               onRunBacktest={handleRunBacktest}
+              onRetryAutoBacktest={() => {
+                inFlightBacktestFpRef.current = '';
+                setBacktestRetryNonce((n) => n + 1);
+              }}
               onDeployStrategyToWorkspace={(stratId, sym, tf) => {
                 setActiveStrategyId(stratId);
                 setPanes((prev) =>
